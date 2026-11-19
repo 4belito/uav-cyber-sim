@@ -1,0 +1,8 @@
+{
+  "mission_s": 60.0,
+  "dt": 0.5,
+  "replan_s": 2.0,
+  "game_horizon_s": 8.0,
+  "doppler_noise_std_hz": 1.0,
+  "process_accel_std_mps2": 1.5
+}

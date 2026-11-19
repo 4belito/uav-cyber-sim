@@ -1,0 +1,18 @@
+experiment:
+  name: aoa_observer_count
+
+  base_config: configs/aoa_localization.yaml
+
+  phase_noise_std_deg: 1.0
+
+  observer_counts:
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 8
+
+  monte_carlo_trials: 3
+
+  base_seed: 8000

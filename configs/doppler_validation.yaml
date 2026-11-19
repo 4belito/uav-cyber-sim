@@ -1,0 +1,6 @@
+radio:
+  carrier_frequency_hz: 2.437e9
+
+sensor:
+  measurement_std_hz: 0.0
+  frequency_bias_hz: 0.0

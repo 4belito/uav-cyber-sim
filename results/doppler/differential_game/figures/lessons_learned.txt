@@ -1,0 +1,22 @@
+In this document I want to report the things I learned when I perform the experiments related to Trajectory Optimization of observers for spoofer detection!
+A. The scenario I am observing in the first set of runs is that all of the 4 formulations (random vs random, optimal spoofer, optimal observers, and zero-sum game) is that the localization error 
+jumps at some point around 5km. And that requires a detailed investigation. Here are the things I came to learn as to why that happens (of course with the help of AI)
+
+B. Once the trajectory planning is done using the LQ formulation or otherwise, the next task is to estimate the locaiton of the spoofer from the doppler shift and the formulated optimization search.
+The optimization seach is formulated as a nonlinear least-squares problem. The following are the reasons as to why that jump may have happened!  
+
+1. One reason can be the non-convex landscape of the optimization formulation. This will make the optimizer to converge to a local optima as opposed the global one 
+
+1.1. This can be solved by using a multiple initialization for the optimization formulation and picking the one that is closer to the optimal solution
+
+Another problem of the non-convex nature of the NLS is that it requires the inversion of the jacobian for step computation during solution search. Which can be in conflic of interest with the way the FIM is formulated as 
+an optimization formulation because we want to minimize the FIM and unless that is carefully controlled it can lead to an ill-condition jacobian matrix, which will cause numerical instability during inversion.  
+
+1.2. Another idea is to use the physical constraints of the uav as a filter to accept/reject the solution to the optimization. If the solution does not make sense interms of the physical constraints -- resolve the optimization again  
+
+2. Another reason could be the FIM in the optimization formulation is accumulated in the entire mission duration. However, the estimator is considering the measurements from the last 8 seconds. 
+
+2.1 This can be solved by using the same time horizon for both FIM and the estimator. 
+
+
+3. The zero-sum game is particularly bad because currently the estimator assumes a constant velocity model for 8 seconds and meanwhile the optimal spoofer changes its motion drastically. 

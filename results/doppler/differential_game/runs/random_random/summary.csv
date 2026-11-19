@@ -1,0 +1,2 @@
+case,position_rmse_m,velocity_rmse_mps,p95_position_error_m,availability,final_logdet,final_lambda_min,observer_effort,spoofer_effort,min_range_m,mean_solve_time_s,mean_iterations
+random_random,252.97583230884234,6.491414233213486,542.9667959230792,0.8209366391184573,25.276680297759192,0.7872547247609543,139.33390379612862,43.610130203993464,114.55046922645057,0.0,0.0

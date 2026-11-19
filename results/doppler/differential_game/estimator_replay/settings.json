@@ -1,0 +1,8 @@
+{
+  "window_s": 8.0,
+  "doppler_noise_std_hz": 1.0,
+  "residual_gate_sigma": 4.0,
+  "map_position_std_m": 120.0,
+  "map_velocity_std_mps": 5.0,
+  "num_random_starts": 8
+}

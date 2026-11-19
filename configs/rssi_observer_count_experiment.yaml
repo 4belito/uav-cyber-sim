@@ -1,0 +1,20 @@
+experiment:
+  name: rssi_observer_count_nested_geometry
+
+  base_config: configs/rssi_localization_4obs.yaml
+
+  # Representative packet-level RSSI uncertainty
+  noise_std_db: 2.0
+
+  observer_counts:
+    - 4
+    - 5
+    - 6
+    - 8
+    
+
+  # Use 3 while testing.
+  # Change to 500 for final data.
+  monte_carlo_trials: 30
+
+  base_seed: 3000

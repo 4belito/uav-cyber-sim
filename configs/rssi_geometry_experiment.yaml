@@ -1,0 +1,16 @@
+experiment:
+  name: rssi_geometry_sensitivity
+
+  base_config: configs/rssi_localization_4obs.yaml
+
+  noise_std_db: 1.0
+
+  geometries:
+    - good_3d
+    - same_altitude
+    - clustered
+    - near_collinear
+
+  monte_carlo_trials: 50
+
+  base_seed: 2000

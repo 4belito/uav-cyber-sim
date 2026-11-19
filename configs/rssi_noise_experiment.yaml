@@ -1,0 +1,18 @@
+experiment:
+  name: rssi_noise_sensitivity
+
+  base_config: configs/rssi_localization_4obs.yaml
+
+  noise_std_db:
+    - 0.0
+    - 0.25
+    - 0.5
+    - 1.0
+    - 1.5
+    - 2.0
+    - 3.0
+    - 4.0
+
+  monte_carlo_trials: 50
+
+  base_seed: 1000

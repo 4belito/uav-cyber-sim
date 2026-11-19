@@ -1,0 +1,2 @@
+method,num_observers,samples,availability,rmse_3d_m,rmse_horizontal_m,rmse_vertical_m,mean_error_m,median_error_m,p95_error_m,max_error_m,median_condition_number,max_condition_number
+RSSI,4,601,1.0,9.903855561952688e-13,3.3827406748244614e-13,9.308244760367518e-13,7.254393633141462e-13,5.28972701115581e-13,2.082120583782107e-12,4.6841960635929095e-12,8.69651471979114,10.225071262496762

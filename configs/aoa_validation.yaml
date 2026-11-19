@@ -1,0 +1,15 @@
+experiment:
+  name: aoa_phase_validation
+
+radio:
+  carrier_frequency_hz: 2.437e9
+
+array:
+  rows: 2
+  columns: 2
+
+  # Expressed relative to wavelength.
+  spacing_wavelengths: 0.5
+
+sensor:
+  phase_noise_std_deg: 0.0
