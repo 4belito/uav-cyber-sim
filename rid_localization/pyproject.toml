@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rid-localization"
+version = "0.1.0"
+description = "Simulation framework for physical-layer localization of Remote ID spoofing transmitters"
+requires-python = ">=3.10"
+
+dependencies = [
+    "numpy",
+    "matplotlib",
+    "PyYAML",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

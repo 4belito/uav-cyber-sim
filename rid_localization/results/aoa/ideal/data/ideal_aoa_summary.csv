@@ -1,0 +1,2 @@
+method,num_observers,array_rows,array_columns,spacing_wavelengths,phase_noise_std_deg,availability,rmse_3d_m,rmse_horizontal_m,rmse_vertical_m,median_error_m,p95_error_m,max_error_m,median_condition_number,max_condition_number
+AoA,3,2,2,0.5,0.0,1.0,1.1433794051717318e-13,5.0167129576721764e-14,1.0274445849650989e-13,8.316689495813723e-14,2.1137900007266122e-13,3.3448379485718703e-13,2.2580841064941146,2.520319637505779

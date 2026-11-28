@@ -1,0 +1,30 @@
+experiment:
+  name: rssi_validation
+
+radio:
+  tx_power_dbm: 20.0
+  carrier_frequency_hz: 2.437e9
+
+propagation:
+  type: log_distance
+  path_loss_exponent: 2.0
+  reference_distance_m: 1.0
+  tx_gain_dbi: 0.0
+  rx_gain_dbi: 0.0
+
+sensor:
+  measurement_std_db: 0.0
+  calibration_bias_db: 0.0
+  sensitivity_dbm: null
+
+validation:
+  distances_m:
+    - 1
+    - 2
+    - 5
+    - 10
+    - 20
+    - 50
+    - 100
+    - 200
+    - 500

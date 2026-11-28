@@ -1,0 +1,52 @@
+simulation:
+  duration_s: 60.0
+  dt_s: 0.1
+  random_seed: 42
+
+radio:
+  carrier_frequency_hz: 2.437e9
+
+array:
+  rows: 2
+  columns: 2
+  spacing_wavelengths: 0.5
+
+sensor:
+  phase_noise_std_deg: 0.0
+
+spoofer:
+  id: SPOOFER
+
+  trajectory:
+    type: linear
+    initial_position_m: [-150.0, -80.0, 80.0]
+    velocity_mps: [5.0, 2.0, 0.2]
+
+observers:
+
+  - id: UAV_1
+    trajectory:
+      type: circular
+      center_m: [0.0, 0.0, 40.0]
+      radius_m: 180.0
+      speed_mps: 10.0
+      initial_angle_deg: 0.0
+      clockwise: false
+
+  - id: UAV_2
+    trajectory:
+      type: circular
+      center_m: [0.0, 0.0, 40.0]
+      radius_m: 180.0
+      speed_mps: 10.0
+      initial_angle_deg: 120.0
+      clockwise: false
+
+  - id: UAV_3
+    trajectory:
+      type: circular
+      center_m: [0.0, 0.0, 40.0]
+      radius_m: 180.0
+      speed_mps: 10.0
+      initial_angle_deg: 240.0
+      clockwise: false

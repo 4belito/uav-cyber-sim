@@ -1,0 +1,2 @@
+method,position_rmse_m,horizontal_rmse_m,vertical_rmse_m,velocity_error_mps,p95_position_error_m,residual_rmse_hz,condition_number,valid
+Doppler,8.770838200965405e-13,1.1365358158555379e-13,8.696889621398655e-13,1.8762769116165146e-14,1.3043830727131805e-12,6.775128881714764e-14,40622.76221257537,True

@@ -1,0 +1,48 @@
+experiment:
+  base_config: configs/doppler_localization.yaml
+
+  monte_carlo_trials: 3
+
+  base_seed: 9000
+
+  frequency_noise_hz:
+    - 0.0
+    - 0.25
+    - 0.5
+    - 1.0
+    - 2.0
+    - 5.0
+    - 10.0
+
+  geometries:
+    - good
+    - same_side
+    - clustered
+    - linear_baseline
+
+  observer_counts:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+
+  observer_speeds_mps:
+    - 0.0
+    - 2.0
+    - 5.0
+    - 10.0
+    - 15.0
+    - 20.0
+
+  frequency_bias_hz:
+    - 0.0
+    - 1.0
+    - 2.0
+    - 5.0
+    - 10.0
+    - 20.0
+    - 50.0
+
+  representative_noise_hz: 1.0

@@ -1,0 +1,16 @@
+experiment:
+  name: aoa_array_configuration
+
+  base_config: configs/aoa_localization.yaml
+
+  phase_noise_std_deg: 1.0
+
+  arrays:
+    - [2, 1]
+    - [2, 2]
+    - [3, 3]
+    - [4, 4]
+
+  monte_carlo_trials: 3
+
+  base_seed: 6000

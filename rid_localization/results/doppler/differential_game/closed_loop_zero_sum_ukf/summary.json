@@ -1,0 +1,11 @@
+{
+    "position_rmse_m": 46.812515192491446,
+    "horizontal_rmse_m": 39.6325403994024,
+    "vertical_rmse_m": 24.91331612084147,
+    "velocity_rmse_mps": 3.8329669648944567,
+    "p95_position_error_m": 128.06248474865697,
+    "ukf_update_acceptance": 1.0,
+    "median_nis": 1.633664231682391,
+    "mean_solver_time_s": 2.87778570693287,
+    "solver_convergence_fraction": 0.0
+}
