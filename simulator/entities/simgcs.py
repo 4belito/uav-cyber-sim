@@ -5,10 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from simulator.config import DATA_PATH
+from simulator.runtime.rid_localizer import read_rid_estimates
+
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from simulator.entities.intervention import Intervention
+    from simulator.entities.radio import RadioModel
     from simulator.entities.simvehicle import SimVehicle, SimVehicles
     from simulator.helpers.processes import SimProcesses
+    from simulator.runtime.rid_localizer import RIDEstimate
 
 
 @dataclass
@@ -43,6 +50,14 @@ class SimGCS:
     - `interventions` — per-vehicle-sysid map of `Intervention`s this GCS applies;
       when a trigger fires the GCS takes over that vehicle with its guided plan.
       Set it via `intervene`.
+    - `localize_rid` — a `RadioModel` to localize Remote ID transmitters with:
+      the GCS turns the RSSI reports of its observer vehicles
+      (`SimVehicle.report_rid_rssi`) into position estimates, logged to
+      `data/rid_estimates_<name>.jsonl` (read back with `rid_estimates`). The
+      model is the GCS's *belief* about the channel, which may differ from the
+      Oracle's `radio` (the physics); `None` (the default) disables it.
+    - `localize_min_observers` — observers that must hear the same beacon
+      before it is solved (>= 4, the minimum for 3-D multilateration).
     """
 
     name: str
@@ -53,6 +68,8 @@ class SimGCS:
     interventions: dict[int, Intervention] = field(
         default_factory=dict[int, "Intervention"], repr=False, compare=False
     )
+    localize_rid: RadioModel | None = None
+    localize_min_observers: int = 4
     vehicles: SimVehicles = field(
         default_factory=lambda: [], init=False, repr=False, compare=False
     )
@@ -63,6 +80,15 @@ class SimGCS:
             f"SimGCS(name={self.name!r}, monitors={self.sysids}, "
             f"owns={self.owned_sysids}, record_positions={self.record_positions}"
         )
+
+    @property
+    def rid_estimates_path(self) -> Path:
+        """JSONL file this GCS's Remote ID localizer writes (see `localize_rid`)."""
+        return DATA_PATH / f"rid_estimates_{self.name}.jsonl"
+
+    def rid_estimates(self) -> list[RIDEstimate]:
+        """Return the transmitter position estimates of the last run, oldest first."""
+        return read_rid_estimates(self.rid_estimates_path)
 
     @property
     def sysids(self) -> list[int]:

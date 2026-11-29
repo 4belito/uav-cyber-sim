@@ -32,7 +32,7 @@ python run.py --visualizer gazebo
 python run.py --visualizer QGroundControl
 ```
 
-Jupyter notebooks in the root are the primary way to run simulations, numbered by complexity/theme: `1-*`/`2-*` single-vehicle basics, `3-*` fleets, `4-*`/`5-*` GCS monitoring and intervention, `6-*` collision avoidance, `7-*` pursuit-evasion, `8-*` Remote ID spoofing, `9-*` through `16-*` MITM attacks (passthrough, blackout, fleet hijack, GCS spoofing, hijack-pursuit, stealth hijack, ghost-mission/naive data injection).
+Jupyter notebooks in the root are the primary way to run simulations, numbered by complexity/theme: `1-*`/`2-*` single-vehicle basics, `3-*` fleets, `4-*`/`5-*` GCS monitoring and intervention, `6-*` collision avoidance, `7-*` pursuit-evasion, `8-*` Remote ID spoofing, `9-*` through `16-*` MITM attacks (passthrough, blackout, fleet hijack, GCS spoofing, hijack-pursuit, stealth hijack, ghost-mission/naive data injection), `17-*` Remote ID spoofer localization (observer RSSI → GCS multilateration, replicating `rid_localization/`).
 
 ## Linting and Type Checking
 
@@ -101,9 +101,10 @@ Port allocation is managed in [simulator/config.py](simulator/config.py) with pe
 
 Plans live in [simulator/planner/plans/](simulator/planner/plans/):
 
-- `AutoPlan` — autonomous waypoint missions
-- `GuidedPlan` — guided mode (manual waypoint injection)
-- `PursuitPlan` — pursuit-evasion game scenario
+- `AutoPlan` — waypoints uploaded as a mission, flown by the autopilot (AUTO mode)
+- `GuidedWaypointPlan` — waypoints sent one by one by Logic, the next once the previous is reached (GUIDED); optional `start_time_s` for a synchronized start
+- `TrajectoryPlan` — a continuous path `p(t)` tied to time (`CircularTrajectory`, `LinearTrajectory`), sampled every `update_interval` and sent with a velocity feed-forward; vehicles started together keep fixed relative timing
+- `PursuitPlan` — target not known in advance: re-read at runtime from another vehicle's Remote ID
 - `InterventionPlan` — a GCS takes over an already-flying vehicle (no arm/takeoff), then holds, lands, or resumes the original mission
 
 Plans are composed of `Action` sequences (arm, takeoff, upload_mission, start_mission, land, etc.) defined in [simulator/planner/actions/](simulator/planner/actions/).
@@ -131,11 +132,12 @@ After cloning: `git submodule update --init --recursive`
 Detailed architecture notes, confirmed behaviors, known bugs and fixes live in [`docs/context/`](docs/context/):
 
 - [`mavlink-routing.md`](docs/context/mavlink-routing.md) — port map, QGC connection model, ArduPilot MissionItemProtocol behavior
-- [`mission-planning.md`](docs/context/mission-planning.md) — AutoPlan order, upload protocol, PushMissionToGCS; GuidedPlan ArduPlane (PlaneTakeOff/PlaneGoTo/PlaneLand, AUTOLAND_DIR_OFF, origin_heading threading)
+- [`mission-planning.md`](docs/context/mission-planning.md) — AutoPlan order, upload protocol, PushMissionToGCS; GuidedWaypointPlan ArduPlane (PlaneTakeOff/PlaneGoTo/PlaneLand, AUTOLAND_DIR_OFF, origin_heading threading)
 - [`ardupilot-sitl.md`](docs/context/ardupilot-sitl.md) — parm files, Gazebo Zephyr axis alignment, TECS/L1 tuning, plane-zephyr SITL physics model, frame-string routing, JSON model ROMFS gotcha, AUTOLAND parameters (WP_DIST/WP_ALT/DIR_OFF)
 - [`copter-iris-sitl.md`](docs/context/copter-iris-sitl.md) — copter-iris frame: iris.json physics, copter-iris.parm, ROMFS auto-rebuild, trajectory equivalence vs gazebo-iris
 - [`gazebo-models.md`](docs/context/gazebo-models.md) — color template system (Jinja2), OGRE material scripts, physics/ardupilot/color_template layout, URI replacement pitfall
 - [`mitm-attacks.md`](docs/context/mitm-attacks.md) — MITM attack taxonomy: strategy classes (passthrough/blackout/intervention/hijack-pursuit/spoof-gcs/cloak-position/ghost-mission), StealthModeMask, and attack-family → notebook map
+- [`rid-localization.md`](docs/context/rid-localization.md) — RSSI spoofer localization: Oracle radio channel (RIDFrame/rssi_dbm), observer RSSI reports, GCS RIDLocalizer, TrajectoryPlan, broadcast-position range quirk, scoring window
 - [`known-issues.md`](docs/context/known-issues.md) — fixed bugs and their root causes
 
 When a session uncovers something non-obvious worth preserving here — a bug's root cause, a subtle hardware/firmware/simulator behavior, a workaround for a specific issue — proactively ask the user for permission to add or update the relevant `docs/context/*.md` file before ending the task. Don't update these files silently or without being asked.

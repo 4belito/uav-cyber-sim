@@ -1,4 +1,4 @@
-"""Pursuit plan: continuously fly toward a target vehicle's Remote ID position."""
+"""Pursuit plan: chase another vehicle's broadcast position."""
 
 from __future__ import annotations
 
@@ -7,20 +7,20 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Self
 
 from simulator.entities.riddata import RIDData
-from simulator.helpers.connections.mavlink.enums import MsgID
-from simulator.helpers.connections.mavlink.streams import ask_msg
 from simulator.planner.action import Action
 from simulator.planner.actions import make_takeoff
+from simulator.planner.actions.navigation import PeriodicTargetStep
 from simulator.planner.plan import Plan, PlanSpec
 from simulator.planner.step import Step
 
 if TYPE_CHECKING:
     from simulator.config import Firmware
+    from simulator.planner.actions.navigation import Target
 
 RIDGetter = Callable[[int], RIDData | None]
 
 
-class PursueStep(Step):
+class PursueStep(PeriodicTargetStep):
     """
     Looping step that continuously commands the vehicle toward a target's
     last known Remote ID position. Never completes — the pursuer keeps
@@ -33,56 +33,44 @@ class PursueStep(Step):
         target_sysid: int,
         update_interval: float = 1.0,
     ) -> None:
-        super().__init__(name)
+        super().__init__(name, update_interval=update_interval)
         self.target_sysid = target_sysid
-        self.update_interval = update_interval
         self._get_target: RIDGetter | None = None
-        self._last_update: float = 0.0
 
     def set_target_getter(self, fn: RIDGetter) -> None:
         """Set the RID lookup function used by this step."""
         self._get_target = fn
 
-    def exec_fn(self) -> None:
-        """Send initial GoTo if target RID is already available."""
-        msg = ask_msg(self.conn, MsgID.GLOBAL_POSITION_INT, interval=100_000)
-        self.mav_manager.send(msg)
-        if self._get_target is not None:
-            rid = self._get_target(self.target_sysid)
-            if rid is not None:
-                self.target_pos = rid.enu_pos
-                self.send_position_target(rid.enu_pos)
-                self._last_update = self.mav_manager.state.sim_time_s() or 0.0
-
-    def check_fn(self) -> bool:
-        """Refresh GoTo with the latest target position; never signals done."""
-        # Sim clock, so `update_interval` is sim seconds regardless of `speedup`.
-        now = self.mav_manager.state.sim_time_s()
-        if now is None:
-            return False
-        update_needed = now - self._last_update >= self.update_interval
-        if update_needed and self._get_target is not None:
-            rid = self._get_target(self.target_sysid)
-            if rid is not None:
-                self.target_pos = rid.enu_pos
-                self.send_position_target(rid.enu_pos)
-                logging.info(
-                    f"🎯 Pursuer {self.sysid}: targeting sysid={self.target_sysid}"
-                    f" at {rid.enu_pos}"
-                )
-            else:
-                logging.debug(
-                    f"🎯 Pursuer {self.sysid}: no RID yet for sysid={self.target_sysid}"
-                )
-            self._last_update = now
-        return False  # never completes
+    def next_target(self, t: float) -> Target | None:
+        """Return the target's latest Remote ID position, if any has arrived."""
+        rid = (
+            self._get_target(self.target_sysid)
+            if self._get_target is not None
+            else None
+        )
+        if rid is None:
+            logging.debug(
+                f"🎯 Pursuer {self.sysid}: no RID yet for sysid={self.target_sysid}"
+            )
+            return None
+        logging.info(
+            f"🎯 Pursuer {self.sysid}: targeting sysid={self.target_sysid}"
+            f" at {rid.enu_pos}"
+        )
+        return rid.enu_pos, None
 
 
 @Plan.register("PursuitPlan")
 class PursuitPlan(Plan):
     """
-    Arms, takes off, then pursues a target vehicle using its Remote ID
-    position broadcasts.
+    Chase another vehicle's broadcast position.
+
+    - **Path:** none in advance; the goal is another vehicle (`target_sysid`).
+    - **Steering:** every `update_interval`, Logic reads the target's latest
+      Remote ID position and sends it as the new GUIDED target.
+    - **Timing:** set by the target: the vehicle heads wherever the target last
+      reported itself, at up to `speed`.
+    - **End:** never; the run ends at the simulation timeout.
     """
 
     def __init__(

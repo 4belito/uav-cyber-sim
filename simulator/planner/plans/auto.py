@@ -1,4 +1,4 @@
-"""Auto plan module for UAV missions."""
+"""Auto plan: a waypoint mission flown by the autopilot."""
 
 from __future__ import annotations
 
@@ -23,7 +23,17 @@ if TYPE_CHECKING:
 
 @Plan.register("AutoPlan")
 class AutoPlan(Plan):
-    """A UAV plan in auto mode to execute a mission file."""
+    """
+    A waypoint mission flown by the autopilot itself.
+
+    - **Path:** an ordered list of waypoints read from a mission file
+      (`mission_path`), with no times attached.
+    - **Steering:** the whole mission is uploaded once and the autopilot flies it
+      on its own in AUTO mode; Logic only monitors progress.
+    - **Timing:** set by the autopilot: each waypoint is reached whenever the
+      vehicle gets there, at up to `navigation_speed`.
+    - **End:** when the autopilot reaches the last mission item.
+    """
 
     def __init__(
         self,

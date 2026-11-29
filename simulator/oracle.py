@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import pickle
@@ -13,11 +14,13 @@ import unicodedata
 from typing import TYPE_CHECKING, Literal
 
 import matplotlib.pyplot as plt
+import numpy as np
 import zmq
 from matplotlib.colors import to_rgb
 
 from simulator.config import DATA_PATH, Color, SimPort, VehPort
 from simulator.helpers.connections import create_zmq_socket, create_zmq_sockets
+from simulator.helpers.coordinates import ENU
 from simulator.helpers.logging.log_reader import read_true_track
 from simulator.runtime.grid import Grid
 
@@ -29,7 +32,8 @@ if TYPE_CHECKING:
     from mpl_toolkits.mplot3d import Axes3D
 
     from simulator.entities import SimGCS, SimVehicle
-    from simulator.entities.riddata import RIDData
+    from simulator.entities.radio import RadioModel
+    from simulator.entities.riddata import RIDData, RIDFrame
     from simulator.helpers.coordinates import GRA, ENUs, GRAPose, GRAs
 
 # Ground-axis plot floor (m), so a straight-line flight isn't zoomed to noise.
@@ -89,6 +93,8 @@ class Oracle:
         network_sim: bool = False,
         rid_frequency: int = 5,
         rid_enabled: bool = True,
+        radio: RadioModel | None = None,
+        seed: int | None = None,
     ) -> None:
         """
         Configure an Oracle. It is not usable until `bind` supplies the
@@ -109,6 +115,17 @@ class Oracle:
         * `network_sim` — relay Remote ID through the external `uli-net-sim` RF
           model instead of the plain range check. Needs that tool installed at
           `/usr/uli-net-sim`; the range check is used when it is off.
+        * `radio` — a `RadioModel` for the Remote ID physical layer: the
+          physics of every link (one model for all vehicles). When set,
+          every relayed beacon carries `rssi_dbm`, the signal strength its
+          receiver measures, computed from the *true* positions of both
+          vehicles. This is what lets observers localize a spoofer. `None`
+          relays beacons without RSSI. Not supported together with
+          `network_sim`. Note: whether a beacon is heard at all is still
+          decided by `transmission_range` between *broadcast* positions, so a
+          spoofer claiming a far-away position needs a range large enough to
+          cover it.
+        * `seed` — seeds the RSSI noise when `radio.noise_std_db > 0`.
 
         Settings that cross a process boundary (heartbeat and stream rates, SITL
         speedup) are not here — they live in `simulator.params.simulation`,
@@ -119,6 +136,13 @@ class Oracle:
         self.network_sim = network_sim
         self.rid_frequency = rid_frequency
         self.rid_enabled = rid_enabled
+        if radio is not None and network_sim:
+            raise ValueError("`radio` is not supported together with `network_sim`")
+        self.radio = radio
+        self._rng = np.random.default_rng(seed)
+        # Latest *true* position of each vehicle, from its `RIDFrame`s; the
+        # channel model needs it and nothing else may see it.
+        self._true_pos: dict[int, ENU] = {}
         # `paths` is the *transmitted* RID track (an attacker's spoofed position);
         # `true_paths` is the real one, filled on demand by `load_true_paths`.
         self.paths: dict[int, ENUs] = {}
@@ -412,7 +436,9 @@ class Oracle:
         """Receive Remote ID messages from one Vehicle and update the store."""
         while not self.stop_sys[sysid].is_set():
             try:
-                rid: RIDData = self.rid_in_socks[sysid].recv_pyobj()
+                frame: RIDFrame = self.rid_in_socks[sysid].recv_pyobj()
+                rid = frame.rid
+                self._true_pos[sysid] = frame.true_enu_pos
                 if rid.last_update > self._sim_now:
                     self._sim_now = rid.last_update  # running max; see `_wait_for`
                 # lat/lon 0,0 is "no EKF fix yet", not a position — it would
@@ -430,6 +456,26 @@ class Oracle:
             except Exception as e:
                 logging.error(f"RID error {sysid}: {e}")
             time.sleep(RX_LOOP_SLEEP)
+
+    def _received_copy(
+        self, rid: RIDData, tx_sysid: int, rx_sysid: int
+    ) -> RIDData | None:
+        """
+        Return the beacon `rid` as vehicle `rx_sysid` receives it.
+
+        Without a radio model the broadcast is delivered as-is. With one, the copy
+        carries the RSSI the receiver measures, computed from the *true* positions
+        of both ends (a spoofed `rid.enu_pos` does not fool physics). `None` when
+        either true position is not known yet, so no beacon without RSSI slips out.
+        """
+        if self.radio is None:
+            return rid
+        tx_pos = self._true_pos.get(tx_sysid)
+        rx_pos = self._true_pos.get(rx_sysid)
+        if tx_pos is None or rx_pos is None:
+            return None
+        rssi = self.radio.rssi_dbm(ENU.distance(tx_pos, rx_pos), self._rng)
+        return dataclasses.replace(rid, rssi_dbm=rssi)
 
     def retransmit_rid(self, sysid: int):
         """Retransmit Remote IDs to neighbor Vehicles (one-shot per update)."""
@@ -528,8 +574,11 @@ class Oracle:
                     for o_sysid in self.grid.iter_neighbors_within(
                         sysid, rid.enu_pos, radius=self.transmission_range
                     ):
+                        rx_rid = self._received_copy(rid, sysid, o_sysid)
+                        if rx_rid is None:
+                            continue
                         with self.rid_locks[o_sysid]:
-                            self.rid_out_socks[o_sysid].send_pyobj(rid)  # type: ignore
+                            self.rid_out_socks[o_sysid].send_pyobj(rx_rid)  # type: ignore
             except Exception as e:
                 logging.error(f"Retransmit error for {sysid} of type {type(e)}: {e}")
             time.sleep(TX_LOOP_SLEEP)

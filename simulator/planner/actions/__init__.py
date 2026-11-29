@@ -7,12 +7,12 @@ from .change_mode import make_set_mode
 from .change_parameter import make_change_nav_speed
 from .land import make_land
 from .monitoring import make_monitoring
-from .navigation import make_path
+from .navigation import make_follow_trajectory, make_path
 from .pre_arm import make_pre_arm
 from .start_mission import make_start_mission
 from .takeoff import make_takeoff
 from .upload_mission import make_upload_mission
-from .wait import make_hold
+from .wait import make_hold, make_wait_until
 
 __all__ = [
     "make_pre_arm",
@@ -22,8 +22,10 @@ __all__ = [
     "make_land",
     "make_change_nav_speed",
     "make_path",
+    "make_follow_trajectory",
     "make_start_mission",
     "make_upload_mission",
     "make_monitoring",
     "make_hold",
+    "make_wait_until",
 ]

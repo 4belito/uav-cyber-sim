@@ -21,6 +21,7 @@ from simulator.config import (
     VehPort,
 )
 from simulator.entities.intervention import Intervention
+from simulator.entities.radio import RadioModel
 from simulator.helpers.connections import create_udp_conn, create_zmq_socket
 from simulator.helpers.connections.mavlink.customenums.customcmd import CustomCmd
 from simulator.helpers.connections.mavlink.streams import make_json_safe
@@ -31,13 +32,16 @@ from simulator.helpers.processes import SimProcess, terminate_process_group
 from simulator.params.simulation import HEARTBEAT_FREQUENCY
 from simulator.runtime.gcs_intervention import InterventionRunner
 from simulator.runtime.gcs_runtime import VehicleRuntime
+from simulator.runtime.rid_localizer import MIN_OBSERVERS, RIDLocalizer
 from simulator.runtime.shutdown import SignalShutdown
+from simulator.runtime.vehicle.rssi_reporter import RID_RSSI_NAME
 from simulator.runtime.vehicle_launcher import launch_vehicle
 
 if TYPE_CHECKING:
     from subprocess import Popen
 
     from simulator.configs import GCSVehicleConfig
+    from simulator.entities.radio import RadioModelDict
 
 heartbeat_event = mavutil.periodic_event(HEARTBEAT_FREQUENCY)
 
@@ -69,6 +73,8 @@ class GCS(SignalShutdown):
         suppress: list[SimProcess],
         gra_origin: dict[str, float],
         record_positions: bool = True,
+        localize_rid: RadioModelDict | None = None,
+        localize_min_observers: int = MIN_OBSERVERS,
     ) -> None:
         super().__init__()
         self.name = name
@@ -107,6 +113,16 @@ class GCS(SignalShutdown):
         # Trajectory logging
         self.record_positions = record_positions
         self.paths: dict[int, GRAs] = {sysid: [] for sysid in self.sysids}
+
+        # Remote ID transmitter localization from observers' RSSI reports.
+        self.rid_localizer: RIDLocalizer | None = None
+        if localize_rid is not None:
+            self.rid_localizer = RIDLocalizer(
+                RadioModel.from_dict(localize_rid),
+                min_observers=localize_min_observers,
+                log_path=DATA_PATH / f"rid_estimates_{self.name}.jsonl",
+            )
+            logging.info(f"🛰️ GCS {self.name}: Remote ID localizer enabled")
         logging.info(f" GCS {self.name} started with {self.n_vehicles} Vehicles")
 
     def run(self) -> None:
@@ -267,6 +283,8 @@ class GCS(SignalShutdown):
                     )
                     if runner is not None:
                         runner.feed(msg)
+                    if self.rid_localizer is not None:
+                        self._feed_localizer(self.rid_localizer, sysid, msg)
 
                     if self.record_positions and msg_type == "GLOBAL_POSITION_INT":
                         pos = cast("mavlink.MAVLink_global_position_int_message", msg)
@@ -300,6 +318,34 @@ class GCS(SignalShutdown):
             self._remove_vehicle(sysid)
             logging.debug(f"Monitor thread finished for Vehicle {sysid}")
         return success
+
+    def _feed_localizer(
+        self, localizer: RIDLocalizer, sysid: int, msg: mavlink.MAVLink_message
+    ) -> None:
+        """
+        Route an observer's position and RSSI reports into the localizer.
+
+        Dispatch on `get_type()`, not `isinstance`: connections decode with the
+        dialect module `mavutil` loaded (v1.0 unless `MAVLINK20` is set), whose
+        classes are distinct from the v2.0 ones imported here for typing, so an
+        `isinstance` check would silently never match. `cast` only informs the
+        type checker.
+        """
+        msg_type = msg.get_type()
+        if msg_type == "GLOBAL_POSITION_INT":
+            pos = cast("mavlink.MAVLink_global_position_int_message", msg)
+            if not (pos.lat == 0 and pos.lon == 0):  # no EKF fix yet
+                gra = GRA.from_global_int(pos.lat, pos.lon, pos.alt)
+                localizer.update_observer(sysid, self.gra_origin.to_rel(gra))
+        elif msg_type == "DEBUG_VECT":
+            vect = cast("mavlink.MAVLink_debug_vect_message", msg)
+            if vect.name == RID_RSSI_NAME:
+                localizer.add_rssi(
+                    observer_sysid=sysid,
+                    tx_sysid=round(vect.y),
+                    beacon_usec=vect.time_usec,
+                    rssi_dbm=vect.x,
+                )
 
     def _remove_vehicle(self, sysid: int):
         """Remove vehicles from the environment."""

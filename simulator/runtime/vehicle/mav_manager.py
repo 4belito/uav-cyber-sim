@@ -60,6 +60,10 @@ class MAVLinkManager(threading.Thread):
         self._stop_event = threading.Event()
         self.data_logger = data_logger
         self.gcs_conns = list(gcs_conns)
+        # The router thread forwards telemetry on `gcs_conns` while the logic
+        # loop may send its own reports (`send_to_gcs`); one writer at a time.
+        self._gcs_lock = threading.Lock()
+        self._epoch_logged = False
 
     def run(self) -> None:
         """Continuously read messages and update state until stopped."""
@@ -78,13 +82,11 @@ class MAVLinkManager(threading.Thread):
                     continue
 
                 self.state.update(msg)
+                if not self._epoch_logged:
+                    self._log_sim_epoch()
 
                 if msg.get_type() in _GCS_TELEMETRY_TYPES:
-                    for gcs_conn in self.gcs_conns:
-                        try:
-                            gcs_conn.mav.send(msg)
-                        except Exception as fwd_exc:
-                            logging.debug("GCS telemetry forward error: %s", fwd_exc)
+                    self._forward_to_gcs(msg)
 
                 self.data_logger.write(
                     {
@@ -103,6 +105,48 @@ class MAVLinkManager(threading.Thread):
         self._stop_event.set()
         self.join()
         self.conn.close()
+
+    def _log_sim_epoch(self) -> None:
+        """
+        Log the launch epoch once, as soon as the state has set it.
+
+        One `sim_epoch` record: the sim clock that `sim_elapsed_s` (and so every
+        launch-relative time, e.g. `start_time_s`) counts from. Analysis reads it
+        back with `log_reader.read_sim_epoch` instead of re-deriving it.
+        """
+        epoch = self.state.sim_epoch_s()
+        if epoch is None:
+            return
+        self.data_logger.write({"type": "sim_epoch", "t": epoch})
+        self._epoch_logged = True
+
+    def _forward_to_gcs(self, msg: mavlink.MAVLink_message) -> None:
+        """Send `msg` on every GCS link, serialized with other GCS writers."""
+        with self._gcs_lock:
+            for gcs_conn in self.gcs_conns:
+                try:
+                    gcs_conn.mav.send(msg)
+                except Exception as fwd_exc:
+                    logging.debug("GCS telemetry forward error: %s", fwd_exc)
+
+    def send_to_gcs(self, msg: mavlink.MAVLink_message) -> None:
+        """
+        Send a logic-generated message (not autopilot telemetry) to every GCS.
+
+        No-op for an unmonitored vehicle. Logged as `mavlink_to_gcs` so the
+        vehicle's JSONL shows what it reported.
+        """
+        if not self.gcs_conns:
+            return
+        self._forward_to_gcs(msg)
+        self.data_logger.write(
+            {
+                "type": "mavlink_to_gcs",
+                "msg_type": msg.get_type(),
+                "data": make_json_safe(msg.to_dict()),
+                "time_sent": time.time(),
+            }
+        )
 
     def send(self, msg: mavlink.MAVLink_message) -> None:
         """Send a MAVLink message and log it."""

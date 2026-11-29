@@ -5,11 +5,16 @@ Includes:
 - GoTo: copter navigation via SET_POSITION_TARGET_GLOBAL_INT.
 - PlaneGoTo: plane navigation via DO_REPOSITION in GUIDED mode.
 - make_path: factory dispatching by firmware.
+- PeriodicTargetStep: base for steps that keep re-sending a moving target
+  (pursuit, trajectory following).
+- FollowTrajectory / make_follow_trajectory: track a time-parameterized path.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+from abc import abstractmethod
 from typing import TYPE_CHECKING
 
 from simulator.helpers.connections.mavlink.enums import Cmd, Frame, MsgID
@@ -20,6 +25,10 @@ from simulator.planner.step import Step
 
 if TYPE_CHECKING:
     from simulator.config import Firmware
+    from simulator.planner.trajectories import Trajectory
+
+# A position target, optionally with a velocity feed-forward (ENU, m and m/s).
+Target = tuple[ENU, ENU | None]
 
 
 class GoTo(Step):
@@ -38,11 +47,10 @@ class GoTo(Step):
         self.wp_margin = wp_margin if wp_margin is not None else 0.5
         self.msg_pos_interval = msg_pos_interval
         self.stop_asking_pos = stop_asking_pos
-        self.type_mask = 0b110111111000
 
     def exec_fn(self) -> None:
         """Send SET_POSITION_TARGET_GLOBAL_INT to the target waypoint."""
-        self.send_position_target(self.wp, self.type_mask)
+        self.send_position_target(self.wp)
         self.mav_manager.send(
             ask_msg(
                 self.conn, MsgID.GLOBAL_POSITION_INT, interval=self.msg_pos_interval
@@ -162,4 +170,111 @@ def make_path(
                 stop_asking_pos=stop_asking_pos,
             )
         )
+    return action
+
+
+class PeriodicTargetStep(Step):
+    """
+    Base for copter steps that keep re-sending a moving position target.
+
+    Every `update_interval` sim seconds (vehicle boot clock, so unaffected by
+    `speedup`) it asks `next_target(t)` for a target, with `t` the sim seconds
+    since the step started, and sends it via `send_position_target`. A velocity
+    in the target is sent as a feed-forward. It also keeps the
+    GLOBAL_POSITION_INT stream on, which drives Remote ID.
+
+    Subclasses implement `next_target` (return `None` to skip this update) and
+    may override `is_done` (default: never).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        update_interval: float,
+        pos_interval: int = 100_000,
+    ) -> None:
+        super().__init__(name)
+        self.update_interval = update_interval
+        self.pos_interval = pos_interval
+        self._t0: float | None = None
+        self._last_update: float = -math.inf
+
+    @abstractmethod
+    def next_target(self, t: float) -> Target | None:
+        """Return the target `t` sim seconds after the step started, or `None`."""
+
+    def is_done(self, t: float) -> bool:
+        """Return whether the step is finished at `t`; never, by default."""
+        return False
+
+    def exec_fn(self) -> None:
+        """Keep the position stream on; the clock starts on the first check."""
+        msg = ask_msg(self.conn, MsgID.GLOBAL_POSITION_INT, interval=self.pos_interval)
+        self.mav_manager.send(msg)
+        self._t0 = None
+        self._last_update = -math.inf
+
+    def check_fn(self) -> bool:
+        """Send the next target when an update is due; done when `is_done`."""
+        now = self.mav_manager.state.sim_time_s()
+        if now is None:
+            return False
+        if self._t0 is None:
+            self._t0 = now
+        t = now - self._t0
+        if self.is_done(t):
+            return True
+        if now - self._last_update >= self.update_interval:
+            target = self.next_target(t)
+            if target is not None:
+                pos, vel = target
+                self.target_pos = pos
+                self.send_position_target(pos, velocity=vel)
+            self._last_update = now
+        return False
+
+
+class FollowTrajectory(PeriodicTargetStep):
+    """
+    Track a continuous trajectory for `duration_s` sim seconds.
+
+    Samples `p(t)` every `update_interval` (time since the step started) and
+    sends each sample with `v(t)` as a velocity feed-forward, so the copter rides
+    along the curve between samples. See `simulator.planner.trajectories`.
+    """
+
+    def __init__(
+        self,
+        trajectory: Trajectory,
+        duration_s: float,
+        update_interval: float = 0.1,
+    ) -> None:
+        super().__init__(
+            name=f"follow trajectory for {duration_s:g}s",
+            update_interval=update_interval,
+        )
+        self.trajectory = trajectory
+        self.duration_s = duration_s
+
+    def next_target(self, t: float) -> Target:
+        """Return the reference position and velocity at `t`."""
+        if t == 0.0:
+            logging.info(f"🛤️ Vehicle {self.sysid}: trajectory started")
+        return self.trajectory.state_at(t)
+
+    def is_done(self, t: float) -> bool:
+        """Return whether `duration_s` has elapsed."""
+        done = t >= self.duration_s
+        if done:
+            logging.info(f"🛤️ Vehicle {self.sysid}: trajectory finished")
+        return done
+
+
+def make_follow_trajectory(
+    trajectory: Trajectory, duration_s: float, update_interval: float = 0.1
+) -> Action[Step]:
+    """Create a FLY action that tracks `trajectory` for `duration_s` sim seconds."""
+    name = Action.Names.FLY
+    action = Action[Step](name=name, emoji=name.emoji)
+    action.add(FollowTrajectory(trajectory, duration_s, update_interval))
     return action

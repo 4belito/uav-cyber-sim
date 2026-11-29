@@ -7,19 +7,20 @@ import logging
 import math
 import threading
 import time
-from queue import Queue
 from typing import TYPE_CHECKING, cast
 
 import zmq
 
 from simulator.config import SimPort, VehPort
-from simulator.entities.riddata import RIDData
+from simulator.entities.riddata import RIDData, RIDFrame
 from simulator.helpers.connections import create_zmq_socket
 from simulator.helpers.connections.mavlink.streams import make_json_safe
 from simulator.helpers.coordinates import ENU, GRA
 from simulator.runtime.vehicle.adsb_conversion import rid_to_adsb_beacon
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from simulator.entities.spoof_profile import SpoofProfile
     from simulator.helpers.logging.data_logger import DataLogger
 
@@ -33,6 +34,7 @@ class RIDManager:
         - Publish RID data to the Oracle
         - Receive RID data from nearby UAVs
         - Forward received RID as ADS-B beacons
+        - Hand each received beacon to `on_beacon`, if given (e.g. RSSI reporting)
         - Record RID input/output streams for dataset generation
     """
 
@@ -44,11 +46,13 @@ class RIDManager:
         gra_origin: GRA,
         data_logger: DataLogger | None = None,
         spoof: SpoofProfile | None = None,
+        on_beacon: Callable[[RIDData], None] | None = None,
     ) -> None:
         self.gra_origin = gra_origin
         self.sysid = sysid
         self.data: RIDData | None = None
-        self.received_rid: Queue[RIDData] = Queue()
+        # Called from the receive thread with every beacon heard.
+        self.on_beacon = on_beacon
         self._latest: dict[int, RIDData] = {}
         self._lock = threading.Lock()  # protects self.data and self.pending
         self._stop = threading.Event()
@@ -141,7 +145,7 @@ class RIDManager:
                     self._veh_t0 = self._veh_now
 
     def publish(self) -> None:
-        """Send current RID snapshot (pyobj) to oracle."""
+        """Send current RID snapshot to the oracle, wrapped in a `RIDFrame`."""
         send_data: RIDData | None = None
         with self._lock:
             if self.pending and self.data is not None:
@@ -160,7 +164,10 @@ class RIDManager:
                 else:
                     logging.debug(f"SEND DATA RID({self.sysid}): {send_data}")
 
-                self._out_sock.send_pyobj(send_data)  # type: ignore
+                # The true position rides along for the Oracle's channel model
+                # (RSSI); the Oracle strips it before relaying to anyone.
+                frame = RIDFrame(rid=send_data, true_enu_pos=self.data.enu_pos)
+                self._out_sock.send_pyobj(frame)  # type: ignore
                 self.pending = False
         if self.logger and send_data is not None:
             self.logger.write(
@@ -180,10 +187,11 @@ class RIDManager:
             try:
                 rid: RIDData = sock.recv_pyobj()  # type: ignore
                 self._latest[rid.sysid] = rid
-                self.received_rid.put(rid)
                 logging.debug(f"Uav {self.sysid} received RID: {rid.sysid}")
                 beacon = rid_to_adsb_beacon(rid)
                 self._adsb_out_sock.send_pyobj(beacon)  # type: ignore
+                if self.on_beacon is not None:
+                    self.on_beacon(rid)
 
                 if self.logger:
                     self.logger.write(

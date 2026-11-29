@@ -11,6 +11,13 @@ TODO:
 - Add support to use different UAV models other than Iris.
 - Add a parameter for waypoint reach distance, similar to Guided mode.
 - Add more cyber attacks and modulireze the current rid spooing attack
+- Use MAVLink 2 consistently: set MAVLINK20=1 before mavutil is first imported
+  (helpers/connections/mavlink/conn.py). Today mavutil decodes with the v1.0
+  dialect while the code types against v2.0 classes, so isinstance on messages
+  silently never matches (forced get_type() + cast, e.g. GCS._feed_localizer).
+  Afterwards isinstance works and most casts can go. Also enables MAVLink 2
+  message signing: a defense to test against the MITM/spoofing attacks.
+  Needs a regression pass over all notebooks (MITM strategies handle raw bytes).
 
 
 The gap actually worth closing

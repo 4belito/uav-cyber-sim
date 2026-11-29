@@ -1,4 +1,4 @@
-"""Guided waypoint plan: waypoints flown one by one by the logic process."""
+"""Guided waypoint plan: waypoints sent to the vehicle one at a time."""
 
 from __future__ import annotations
 
@@ -21,14 +21,17 @@ if TYPE_CHECKING:
 @Plan.register("GuidedWaypointPlan")
 class GuidedWaypointPlan(Plan):
     """
-    Waypoints flown one by one by the logic process, in GUIDED mode.
+    Waypoints sent to the vehicle one at a time.
 
-    Logic sends a GoTo per waypoint and moves on once it is reached. See
-    `AutoPlan` to upload the waypoints as a mission the autopilot flies itself.
-
-    With `start_time_s`, the vehicle flies to the first navigation waypoint and
-    holds there until that vehicle boot-clock time before flying the rest, so
-    several vehicles can start their paths together (see `Plan.start_at`).
+    - **Path:** an ordered list of waypoints (`wps`), with no times attached.
+    - **Steering:** Logic sends one waypoint at a time in GUIDED mode, and the
+      next once the vehicle is within `wp_margin` of the current one.
+    - **Timing:** set by arrival: each waypoint is reached whenever the vehicle
+      gets there, at up to `navigation_speed`. With `start_time_s`, the vehicle
+      first holds at the first waypoint until `start_time_s` sim seconds after
+      launch (`Plan.start_at`), so several vehicles can set off together.
+    - **End:** after the last waypoint it lands (`land=True`, the default) or
+      holds position.
     """
 
     def __init__(

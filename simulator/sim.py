@@ -185,24 +185,22 @@ class Simulator(Generic[VehT]):
         `timeout` is a cap in **sim seconds** (the vehicles' telemetry clock, so
         `speedup` doesn't change it) on the flying, and the way to run a scenario
         with no ending of its own — a pursuit where nobody is caught, drones told
-        to hover forever, a plan that wedges. When it expires the run is torn
-        down by `stop()` rather than left hanging, and so it is on Ctrl-C or any
-        error; a run that finishes on its own is left up, as before, so the
-        visualizer stays on screen. The default `None` waits forever.
+        to hover forever, a plan that wedges. The default `None` waits forever.
+
+        However the run ends — every mission done, the timeout, Ctrl-C or an
+        error — it is torn down by `stop()`: SITL, the visualizer and every other
+        process close instead of leaving drones hovering. Recorded data is kept,
+        so the trajectories stay plottable afterwards.
 
         Returns True when every mission completed, False when the timeout
         stopped the run first.
         """
         self.launch()
         try:
-            completed = self.oracle.run(timeout=timeout)
-        except BaseException:
+            return self.oracle.run(timeout=timeout)
+        finally:
             # Ctrl-C too: a half-stopped run holds ports and fails the next launch.
             self.stop()
-            raise
-        if not completed:
-            self.stop()
-        return completed
 
     def stop(self) -> None:
         """
@@ -290,6 +288,7 @@ class Simulator(Generic[VehT]):
                 "gcs_telem_ports": self.veh_telem_ports[sysid],
                 "rid_frequency": self.oracle.rid_frequency,
                 "spoof": veh.spoof_spec(),
+                "report_rid_rssi": veh.report_rid_rssi,
             }
             config_path = self.logic_dir / f"logic_config_{sysid}.json"
             with config_path.open("w") as f:
@@ -316,6 +315,10 @@ class Simulator(Generic[VehT]):
                 "name": gcs_name,
                 "oracle_port_offset": self.orc_port_offset,
                 "record_positions": gcs.record_positions,
+                "localize_rid": (
+                    gcs.localize_rid.to_dict() if gcs.localize_rid is not None else None
+                ),
+                "localize_min_observers": gcs.localize_min_observers,
                 "vehicles": veh_configs,
                 "terminals": terminals,
                 "suppress": suppress,

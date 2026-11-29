@@ -267,7 +267,7 @@ class Intervention:
     A `Trigger` plus the guided `Plan` the GCS runs while the trigger holds.
 
     `plan` must assume the target is **already airborne** (no arm/takeoff) — use
-    `InterventionPlan`, not `GuidedPlan` / `AutoPlan`. A plan that *uploads* its
+    `InterventionPlan`, not `GuidedWaypointPlan` / `AutoPlan`. A plan that *uploads* its
     own mission replaces the target's, so pair it only with a one-way
     `MissionTrigger`.
 

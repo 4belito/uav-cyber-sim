@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import time
+from functools import partial
 from typing import TYPE_CHECKING
 
 from pymavlink import mavutil
@@ -34,6 +35,7 @@ from simulator.planner import Action, Plan, PlanSpec, State, Step
 from simulator.runtime.vehicle.gcs_cmd_forwarder import GCSCommandForwarder
 from simulator.runtime.vehicle.mav_manager import MAVLinkManager
 from simulator.runtime.vehicle.rid_manager import RIDManager
+from simulator.runtime.vehicle.rssi_reporter import report_rid_rssi
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -142,6 +144,12 @@ def start_logic(config: LogicConfig):
 
     # Shared telemetry state
     data_logger = DataLogger(path=DATA_PATH / "msgs", sysid=sysid)
+    mav_mng = MAVLinkManager(
+        conn=ap_conn,
+        data_logger=data_logger,
+        gcs_conns=cs_conns,
+    )
+    report_rssi = config.get("report_rid_rssi", False)
     rid_mng = RIDManager(
         sysid,
         veh_port_offset,
@@ -149,11 +157,10 @@ def start_logic(config: LogicConfig):
         gra_origin,
         data_logger=data_logger,
         spoof=spoof,
-    )
-    mav_mng = MAVLinkManager(
-        conn=ap_conn,
-        data_logger=data_logger,
-        gcs_conns=cs_conns,
+        # Observer: forward each beacon's RSSI to the GCSs as soon as it arrives.
+        on_beacon=partial(report_rid_rssi, mav_manager=mav_mng)
+        if report_rssi
+        else None,
     )
 
     ap_conn.wait_heartbeat()
@@ -183,6 +190,8 @@ def start_logic(config: LogicConfig):
         hb.get_srcComponent(),
     )
     rid_mng.start()
+    if report_rssi:
+        logging.info(f"📡 Vehicle {sysid}: reporting Remote ID RSSI to its GCSs")
 
     plan = Plan.build(plan_spec)
     bind_rid_getter = getattr(plan, "bind_rid_getter", None)

@@ -1,4 +1,4 @@
-"""Intervention plan: a guided sequence a GCS applies to an already-flying vehicle."""
+"""Intervention plan: a GCS takes over an already-flying vehicle."""
 
 from __future__ import annotations
 
@@ -24,21 +24,25 @@ if TYPE_CHECKING:
 @Plan.register("InterventionPlan")
 class InterventionPlan(Plan):
     """
-    A guided plan a GCS runs against a vehicle that is already airborne.
+    A GCS takes over an already-flying vehicle.
 
-    Unlike `GuidedPlan` it has **no arm/pre-arm/takeoff** — the target is already
-    flying its own mission when the GCS takes over. It switches the vehicle to
-    GUIDED, flies it through `wps` (all treated as go-to targets, none dropped),
-    then — depending on the tail option — holds position (default), lands
-    (`land=True`), or hands the vehicle back to its own mission (`resume=True`:
-    switch mode so ArduPilot continues from the paused item, then idle). With
-    `resume` the intervention releases control even under a monotone
+    - **Path:** an ordered list of waypoints (`wps`, ENU relative to the run
+      origin), with no times attached; every one is flown, none dropped.
+    - **Steering:** a GCS switches the airborne vehicle to GUIDED (no arm or
+      takeoff) and sends one waypoint at a time, the next once the current one
+      is reached.
+    - **Timing:** set by arrival, starting when the GCS's trigger fires.
+    - **End:** after the last waypoint it holds position (the default), lands
+      (`land=True`), or hands the vehicle back to its own mission
+      (`resume=True`: switch mode so ArduPilot continues from the paused item,
+      then idle).
+
+    With `resume` the intervention releases control even under a monotone
     `MissionTrigger`, because the release is part of the plan rather than the
-    trigger. The resume mode defaults to firmware AUTO but `c`
-    lets `InterventionRunner` override it with the vehicle's actual
-    pre-takeover mode, so a GUIDED-flown target resumes to GUIDED rather than
-    being forced into AUTO. Every waypoint is an ENU relative to the run
-    origin; the go-to steps convert to geodetic at `bind` time.
+    trigger. The resume mode defaults to firmware AUTO, but `set_resume_mode`
+    lets `InterventionRunner` override it with the vehicle's actual pre-takeover
+    mode, so a GUIDED-flown target resumes to GUIDED rather than being forced
+    into AUTO.
     """
 
     def __init__(

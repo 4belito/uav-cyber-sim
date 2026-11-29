@@ -154,13 +154,27 @@ class Step(MissionElement, ABC):
         elif self.state == State.FAILED:
             logging.warning("⚠️ Already failed! Cannot perform this step again!")
 
+    # SET_POSITION_TARGET type masks (a set bit = ignore that field). Both ignore
+    # acceleration, yaw and yaw rate.
     _POSITION_TYPE_MASK: int = 0b110111111000
+    # Position + velocity: the velocity is a feed-forward, so the copter tracks a
+    # moving target without lagging behind it.
+    _POSITION_VELOCITY_TYPE_MASK: int = 0b110111000000
 
-    def send_position_target(
-        self, target: ENU, type_mask: int = _POSITION_TYPE_MASK
-    ) -> None:
-        """Encode and send SET_POSITION_TARGET_GLOBAL_INT for a local ENU target."""
+    def send_position_target(self, target: ENU, velocity: ENU | None = None) -> None:
+        """
+        Encode and send SET_POSITION_TARGET_GLOBAL_INT for a local ENU target.
+
+        Pass `velocity` (ENU, m/s) to add a velocity feed-forward; the type mask
+        follows from it (position only, or position + velocity).
+        """
         gra_wp = self.origin.to_abs(target)
+        type_mask = self._POSITION_TYPE_MASK
+        vel_ned: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        if velocity is not None:
+            type_mask = self._POSITION_VELOCITY_TYPE_MASK
+            ned = velocity.to_ned()
+            vel_ned = (ned.x, ned.y, ned.z)
         msg = self.conn.mav.set_position_target_global_int_encode(
             10,
             self.conn.target_system,
@@ -168,9 +182,7 @@ class Step(MissionElement, ABC):
             Frame.GLOBAL_INT,
             type_mask,
             *gra_wp.to_global_int_alt_in_meters(),
-            0,
-            0,
-            0,
+            *vel_ned,
             0,
             0,
             0,

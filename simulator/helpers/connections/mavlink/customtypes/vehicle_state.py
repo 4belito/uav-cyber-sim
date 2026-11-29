@@ -18,7 +18,15 @@ class VehicleStateP(Protocol):
         """Update the vehicle state with a new MAVLink message."""
 
     def sim_time_s(self) -> float | None:
-        """Vehicle boot clock in seconds (advances at SITL `speedup`)."""
+        """Vehicle sim clock in seconds (advances at SITL `speedup`)."""
+        ...
+
+    def sim_epoch_s(self) -> float | None:
+        """Sim clock (s) of this vehicle's first timestamped message."""
+        ...
+
+    def sim_elapsed_s(self) -> float | None:
+        """Sim seconds since this vehicle's first timestamped message."""
         ...
 
     @overload

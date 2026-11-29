@@ -75,9 +75,9 @@ Plan.arm() returns:
 
 > **Confidence:** Confirmed from repo (`simulator/planner/plan.py:118-141`)
 
-## GuidedPlan: ArduPlane Implementation
+## GuidedWaypointPlan: ArduPlane Implementation
 
-File: `simulator/planner/plans/guided.py`
+File: `simulator/planner/plans/guided_waypoint.py`
 
 ### Takeoff — `PlaneTakeOff` (`takeoff.py`)
 
@@ -91,7 +91,7 @@ check_fn():
   set_mode(PlaneMode.GUIDED)    ← switch back for DO_REPOSITION navigation
 ```
 
-- `approach_heading` is computed in `GuidedPlan.__init__` from the last trajectory leg: `math.degrees(math.atan2(dx, dy)) % 360` (ENU frame: `atan2(East, North)` = compass bearing). Stored as `autoland_dir_off` in the plan spec.
+- `approach_heading` is computed in `GuidedWaypointPlan.__init__` from the last trajectory leg: `math.degrees(math.atan2(dx, dy)) % 360` (ENU frame: `atan2(East, North)` = compass bearing). Stored as `autoland_dir_off` in the plan spec.
 - `AUTOLAND_DIR_OFF` **must** be set before ground speed exceeds 5 m/s in TAKEOFF mode — ArduPlane captures `initial_direction = gps.ground_course() + AUTOLAND_DIR_OFF` exactly once. After takeoff the stored direction is frozen.
 - `origin_heading` (= SITL spawn heading = `spawn_heading` in logic config) is threaded through `sim.py → spawn_heading → logic.py → VehicleLogic → plan.bind(origin_heading=...) → Step.origin_heading`.
 
@@ -121,7 +121,7 @@ check_fn():
 
 ### `origin_heading` Threading
 
-`GuidedPlan` needs the SITL spawn heading at step execution time to compute `AUTOLAND_DIR_OFF`. The chain:
+`GuidedWaypointPlan` needs the SITL spawn heading at step execution time to compute `AUTOLAND_DIR_OFF`. The chain:
 
 1. `sim.py`: parses `spawn_heading = float(visualizer.home_str(veh).split(",")[3])` — actual SITL `--home` heading (visualizer-dependent, see below)
 2. Saves as `"spawn_heading"` in `logic_config.json`

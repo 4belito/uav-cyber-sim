@@ -27,6 +27,8 @@ class VehicleState:
 
         # Latest telemetry message per MAVLink type
         self.messages: dict[str, mavlink.MAVLink_message] = {}
+        # Sim clock (s) of the first timestamped message: see `sim_elapsed_s`.
+        self._sim_epoch_s: float | None = None
         # TODO: Check if queues is being used
         # Transactional message queues (MISSION_REQUEST, COMMAND_ACK, etc.)
         self.queues: defaultdict[str, queue.Queue[mavlink.MAVLink_message]] = (
@@ -44,6 +46,10 @@ class VehicleState:
         msg_type: str = msg.get_type()
         with self._lock:
             self.messages[msg_type] = msg
+            if self._sim_epoch_s is None and msg_type in _SIM_CLOCK_TYPES:
+                boot_ms = getattr(msg, "time_boot_ms", None)
+                if boot_ms is not None:
+                    self._sim_epoch_s = float(boot_ms) / 1000.0
 
         self.queues[msg_type].put(msg)
 
@@ -58,18 +64,47 @@ class VehicleState:
 
     def sim_time_s(self) -> float | None:
         """
-        Return the vehicle's boot clock in seconds, or `None` if no timestamped
+        Return the vehicle's sim clock in seconds, or `None` if no timestamped
         message has arrived yet.
 
         It advances at SITL `speedup` (and slows with the sim if the host can't
         keep up), so timing measured against it tracks mission progress rather
-        than the wall clock.
+        than the wall clock. Use it for durations (differences). Its absolute
+        value is not "time since launch": headless SITL starts it near 0 at boot,
+        but under Gazebo it is Gazebo's simulation time, which can be large. For
+        a launch-relative time use `sim_elapsed_s`.
         """
         for msg_type in _SIM_CLOCK_TYPES:
             boot_ms = getattr(self.get(msg_type), "time_boot_ms", None)
             if boot_ms is not None:
                 return float(boot_ms) / 1000.0
         return None
+
+    def sim_epoch_s(self) -> float | None:
+        """
+        Return the sim clock (s) of this vehicle's first timestamped message.
+
+        The launch epoch `sim_elapsed_s` counts from. `MAVLinkManager` logs it
+        once (a `sim_epoch` record) so analysis can read it back exactly
+        (`log_reader.read_sim_epoch`). `None` until that first message arrives.
+        """
+        with self._lock:
+            return self._sim_epoch_s
+
+    def sim_elapsed_s(self) -> float | None:
+        """
+        Return sim seconds since this vehicle's first timestamped message.
+
+        Unlike `sim_time_s`, it starts near 0 when logic first hears the vehicle,
+        whichever visualizer drives the clock, so it can express "t seconds after
+        launch" (e.g. a common start time shared by several vehicles). `None`
+        until the first timestamped message arrives.
+        """
+        now = self.sim_time_s()
+        epoch = self.sim_epoch_s()
+        if now is None or epoch is None:
+            return None
+        return now - epoch
 
     def wait_for(
         self,

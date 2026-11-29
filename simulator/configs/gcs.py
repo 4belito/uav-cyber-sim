@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, TypedDict
 
 if TYPE_CHECKING:
+    from simulator.entities.radio import RadioModelDict
     from simulator.helpers.processes import SimProcesses
 
 
@@ -71,6 +72,8 @@ class GCSConfig(TypedDict):
     - `terminals` — which per-vehicle subprocesses get their own visible terminal
       window; the rest run headless.
     - `suppress` — which subprocesses have their stdout/stderr discarded.
+    - `localize_rid` — the serialized `RadioModel` of a Remote ID localizing GCS,
+      or `None`; `localize_min_observers` goes with it (see `SimGCS`).
     """
 
     name: str
@@ -79,3 +82,5 @@ class GCSConfig(TypedDict):
     record_positions: bool
     terminals: SimProcesses
     suppress: SimProcesses
+    localize_rid: RadioModelDict | None
+    localize_min_observers: int
