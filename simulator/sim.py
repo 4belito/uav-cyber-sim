@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import socket
+import time
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, ClassVar, Generic
 
 from simulator.config import (
@@ -21,17 +24,25 @@ from simulator.config import (
     SitlPort,
     VehPort,
 )
-from simulator.entities import Intervention, VehT
+from simulator.entities import VehT
 from simulator.external.sitl import resolve_sitl_build
 from simulator.helpers.cleanup import (
     ALL_PROCESSES,
     clean_adsb_ptys,
     graceful_terminate,
     kill_processes,
+    reset_run_outputs,
 )
 from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.math import connection_id
-from simulator.helpers.processes import SimProcess, create_process
+from simulator.helpers.processes import (
+    OWNER_PID_ENV,
+    SimProcess,
+    create_process,
+    stop_registered,
+    terminate_groups,
+)
+from simulator.runtime.manifest import RunManifest, build_manifest, write_manifest
 from simulator.runtime.vehicle_launcher import launch_vehicle
 
 if TYPE_CHECKING:
@@ -96,6 +107,7 @@ class Simulator(Generic[VehT]):
         self.orc_port_offset: int
         self.verbose = verbose
         self.speedup = speedup  # SITL clock multiplier: how fast, not what
+        self.manifest: RunManifest | None = None
         setup_logging(
             LOGS_PATH / f"{self.oracle_name}.log", verbose=verbose, console_output=True
         )
@@ -110,7 +122,20 @@ class Simulator(Generic[VehT]):
         Simulation-wide ports are claimed first (few, and QGC's is fixed), then
         the vehicle search excludes them, so the two groups stay disjoint however
         far the vehicle blocks climb.
+
+        Every GCS's controllers are validated first (`SimGCS.check_controllers`),
+        so a misconfigured one fails before any process starts.
+
+        Processes this kernel launched for an earlier run that are still up (a
+        visualizer left on screen), and any orphaned by a kernel that crashed or
+        restarted, are stopped first, so they hold no ports or locks. Every
+        process launched from here on carries this process's pid as the run
+        owner: they stop themselves if it dies. The previous run's outputs in
+        `data/`, `logs/` and the SITL logs are then deleted (mission files are
+        kept), so each launch writes a fresh, unmixed set; the scenario is
+        recorded in `data/manifest.json`.
         """
+        self._prepare_run()
         self.orc_port_offset = self._find_port_offsets(
             [SimPort.ORC_DONE], 1, {int(SimPort.QGC)}
         )[0]
@@ -133,6 +158,27 @@ class Simulator(Generic[VehT]):
         self._launch_unassigned_vehicles()
         # Wired up here: the Oracle's dependencies exist only now.
         self.oracle.bind(self.gra_origin, port_offset=self.orc_port_offset)
+        self.manifest = build_manifest(
+            self.oracle, visualizer=self.visualizer.name, speedup=self.speedup
+        )
+        write_manifest(self.manifest)
+
+    def _prepare_run(self) -> None:
+        """Validate configuration and prepare a clean run environment."""
+        for gcs in self.oracle.gcss.values():
+            gcs.check_controllers()
+        stop_registered(dead_owners_only=True)
+        stop_registered(owners={os.getpid()})
+        # Every run starts from empty output folders, so a re-run in the same
+        # kernel never appends to the last run's files; this kernel's log file
+        # is reopened inside the fresh `logs/`.
+        reset_run_outputs()
+        setup_logging(
+            LOGS_PATH / f"{self.oracle_name}.log",
+            verbose=self.verbose,
+            console_output=True,
+        )
+        os.environ[OWNER_PID_ENV] = str(os.getpid())
 
     def preview(self):
         """
@@ -171,6 +217,7 @@ class Simulator(Generic[VehT]):
                 suppress_output=SimProcess.GCS in suppress,
                 title=f"GCS: {gcs_name}",
                 env_cmd=ENV_CMD_PYT,
+                role=SimProcess.GCS,
             )
             logging.info(f"🚀 GCS {gcs_name} launched (PID {p.pid})")
 
@@ -185,22 +232,89 @@ class Simulator(Generic[VehT]):
         `timeout` is a cap in **sim seconds** (the vehicles' telemetry clock, so
         `speedup` doesn't change it) on the flying, and the way to run a scenario
         with no ending of its own — a pursuit where nobody is caught, drones told
-        to hover forever, a plan that wedges. The default `None` waits forever.
-
-        However the run ends — every mission done, the timeout, Ctrl-C or an
-        error — it is torn down by `stop()`: SITL, the visualizer and every other
-        process close instead of leaving drones hovering. Recorded data is kept,
-        so the trajectories stay plottable afterwards.
+        to hover forever, a plan that wedges. When it expires the run is torn
+        down by `stop()` rather than left hanging, and so it is on Ctrl-C or any
+        error; a run that finishes on its own is left up, as before, so the
+        visualizer stays on screen. The default `None` waits forever.
 
         Returns True when every mission completed, False when the timeout
-        stopped the run first.
+        stopped the run first. The outcome is added to `data/manifest.json`.
         """
         self.launch()
+        t0 = time.monotonic()
         try:
-            return self.oracle.run(timeout=timeout)
-        finally:
+            with ExitStack() as overlays:
+                self._enter_localization_overlays(overlays)
+                completed = self.oracle.run(timeout=timeout)
+        except BaseException:
             # Ctrl-C too: a half-stopped run holds ports and fails the next launch.
+            self._record_outcome(None, timeout, t0)
             self.stop()
+            raise
+        if completed:
+            # GCS-owned vehicles were torn down by their GCS; these have none.
+            self._stop_unassigned_vehicles()
+        else:
+            self.stop()
+        self._record_outcome(completed, timeout, t0)
+        return completed
+
+    def _enter_localization_overlays(self, stack: ExitStack) -> None:
+        """Start live Gazebo overlays for GCSs with localization configured."""
+        if self.visualizer.name != "Gazebo":
+            return
+        from simulator.visualizer.gazebo.gazebo import Gazebo
+
+        visualizer = self.visualizer
+        if not isinstance(visualizer, Gazebo) or not visualizer.show_localization:
+            return
+
+        from simulator.localization.config import LocalizationSpec
+        from simulator.visualizer.gazebo.live_markers import LocalizationOverlay
+
+        for gcs in self.oracle.gcss.values():
+            if not any(isinstance(c, LocalizationSpec) for c in gcs.controllers):
+                continue
+            observers = {
+                vehicle.sysid: vehicle.color
+                for vehicle in gcs.vehicles
+                if vehicle.report_rid_rx
+            }
+            if not observers:
+                continue
+            stack.enter_context(
+                LocalizationOverlay(
+                    self.oracle,
+                    gcs,
+                    observers,
+                    show_ranges=visualizer.show_localization_ranges,
+                )
+            )
+
+    def _record_outcome(
+        self, completed: bool | None, timeout: float | None, t0: float
+    ) -> None:
+        """Add how the run ended to the manifest (`completed=None`: aborted)."""
+        if self.manifest is None:
+            return
+        self.manifest["run"] = {
+            "completed": completed,
+            "timeout_s": timeout,
+            "wall_time_s": round(time.monotonic() - t0, 3),
+        }
+        write_manifest(self.manifest)
+
+    def _stop_unassigned_vehicles(self) -> None:
+        """Stop the processes of vehicles no GCS owns (their missions are over)."""
+        backends = {SimProcess.ARDUPILOT, SimProcess.ADSB_SOCAT}
+        roles = [
+            (r, p) for veh in self.unassigned_procs.values() for r, p in veh.items()
+        ]
+        terminate_groups(p.pid for r, p in roles if r not in backends)
+        terminate_groups(p.pid for r, p in roles if r in backends)
+        for _, proc in roles:
+            proc.poll()
+        self.unassigned_procs.clear()
 
     def stop(self) -> None:
         """
@@ -213,17 +327,23 @@ class Simulator(Generic[VehT]):
         is the one that wipes those, and is still what you want before a *new*
         run in the same kernel.
 
-        The GCS processes are asked to stop *gracefully* first (SIGTERM), so one
-        torn down mid-run by a timeout still flushes its recorded trajectories
-        (see `GCS.close`) before the SIGKILL sweep below takes everything down.
+        Every process this run launched (it is in the process registry, see
+        `simulator.helpers.processes`) is stopped as a whole process group, all
+        at once and *gracefully* first (SIGTERM): the GCS, Logic, MITM and ADS-B
+        processes flush their data (see `ManagedProcess`), and QGroundControl /
+        Gazebo exit cleanly; only what ignores SIGTERM for 2 s is SIGKILLed.
+        This returns as soon as everything is gone. A name-based sweep then
+        catches anything unregistered (e.g. the inner process of a visible
+        terminal, which gets a moment to flush on its SIGHUP).
         """
         # Release the Oracle's in-process sockets before hunting port holders.
         self.oracle.close()
-        # Give the GCSs a moment to catch SIGTERM and flush before the hard kill.
-        graceful_terminate([f"python3 -m simulator.{SimProcess.GCS}"])
+        n = stop_registered(owners={os.getpid()})
+        self.unassigned_procs.clear()
+        graceful_terminate(["python3 -m simulator."], grace=1.0)
         kill_processes(ALL_PROCESSES)
         clean_adsb_ptys()
-        logging.info("🛑 Simulation stopped")
+        logging.info(f"🛑 Simulation stopped ({n} process groups)")
 
     def _launch_unassigned_vehicles(self) -> None:
         """
@@ -288,7 +408,7 @@ class Simulator(Generic[VehT]):
                 "gcs_telem_ports": self.veh_telem_ports[sysid],
                 "rid_frequency": self.oracle.rid_frequency,
                 "spoof": veh.spoof_spec(),
-                "report_rid_rssi": veh.report_rid_rssi,
+                "report_rid_rx": veh.report_rid_rx,
             }
             config_path = self.logic_dir / f"logic_config_{sysid}.json"
             with config_path.open("w") as f:
@@ -301,24 +421,22 @@ class Simulator(Generic[VehT]):
             suppress = self.suppress if gcs.suppress is None else gcs.suppress
             veh_configs: list[GCSVehicleConfig] = []
             for veh in gcs.vehicles:
-                # This GCS's index in veh.all_gcss -> telem port + process ownership.
+                # This GCS's index in veh.all_gcss -> telem port.
                 idx = next(i for i, g in enumerate(veh.all_gcss) if g is gcs)
                 veh_configs.append(
                     self._build_veh_config(
                         veh.sysid,
                         telem_port=self.veh_telem_ports[veh.sysid][idx],
-                        owner=idx == 0,
-                        intervention=gcs.interventions.get(veh.sysid),
+                        # Not `idx == 0`: with no owner, the first *monitor* is
+                        # at index 0, and the Simulator launches the vehicle too.
+                        owner=veh.owner_gcs is gcs,
                     )
                 )
             gcs_config = {
                 "name": gcs_name,
                 "oracle_port_offset": self.orc_port_offset,
                 "record_positions": gcs.record_positions,
-                "localize_rid": (
-                    gcs.localize_rid.to_dict() if gcs.localize_rid is not None else None
-                ),
-                "localize_min_observers": gcs.localize_min_observers,
+                "controllers": [spec.to_dict() for spec in gcs.controllers],
                 "vehicles": veh_configs,
                 "terminals": terminals,
                 "suppress": suppress,
@@ -379,7 +497,6 @@ class Simulator(Generic[VehT]):
         sysid: int,
         telem_port: int,
         owner: bool,
-        intervention: Intervention | None = None,
     ) -> GCSVehicleConfig:
         veh = self.oracle.vehicles[sysid]
 
@@ -459,8 +576,5 @@ class Simulator(Generic[VehT]):
             ),
             "mitm": mitm_enabled,
             "mitm_cmd": mitm_cmd,
-            "intervention": (
-                intervention.to_dict() if intervention is not None else None
-            ),
         }
         return veh_config

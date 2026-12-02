@@ -29,7 +29,7 @@ GCS_FORWARD_TYPES: frozenset[str] = frozenset(
 
 
 class GCSCommandForwarder(threading.Thread):
-    """Reads MAVLink messages arriving from the GCS and forwards whitelisted ones to SITL."""
+    """Forward whitelisted MAVLink commands from the GCS to SITL."""
 
     def __init__(self, src_conn: MAVConnection, dst_conn: MAVConnection) -> None:
         super().__init__(daemon=True)
@@ -38,6 +38,7 @@ class GCSCommandForwarder(threading.Thread):
         self._stop_event = threading.Event()
 
     def run(self) -> None:
+        """Forward permitted GCS commands until asked to stop."""
         while not self._stop_event.is_set():
             try:
                 msg = self.src_conn.recv_match(blocking=True, timeout=0.1)
@@ -50,6 +51,7 @@ class GCSCommandForwarder(threading.Thread):
                 logging.error("GCSCommandForwarder error: %s", exc)
 
     def stop(self) -> None:
+        """Stop the worker and close its GCS command connection."""
         self._stop_event.set()
         self.join()
         self.src_conn.close()

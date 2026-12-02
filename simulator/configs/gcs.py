@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, TypedDict
 
 if TYPE_CHECKING:
-    from simulator.entities.radio import RadioModelDict
     from simulator.helpers.processes import SimProcesses
 
 
@@ -38,8 +37,6 @@ class GCSVehicleConfig(TypedDict):
 
     - `mitm` — whether a man-in-the-middle proxy sits on this vehicle's
       GCS<->Logic links (`mitm_cmd` is then non-empty).
-    - `intervention` — a serialized `Intervention` (`{trigger, plan_spec, ...}`),
-      or `None` for no GCS intervention.
     """
 
     sysid: int
@@ -52,7 +49,6 @@ class GCSVehicleConfig(TypedDict):
     adsb_cmd: str
     mitm: bool
     mitm_cmd: str
-    intervention: dict[str, Any] | None
 
 
 class GCSConfig(TypedDict):
@@ -72,8 +68,8 @@ class GCSConfig(TypedDict):
     - `terminals` — which per-vehicle subprocesses get their own visible terminal
       window; the rest run headless.
     - `suppress` — which subprocesses have their stdout/stderr discarded.
-    - `localize_rid` — the serialized `RadioModel` of a Remote ID localizing GCS,
-      or `None`; `localize_min_observers` goes with it (see `SimGCS`).
+    - `controllers` — the GCS's serialized `ControllerSpec`s (each tagged by
+      `kind`), in the order they are built (see `SimGCS.controllers`).
     """
 
     name: str
@@ -82,5 +78,4 @@ class GCSConfig(TypedDict):
     record_positions: bool
     terminals: SimProcesses
     suppress: SimProcesses
-    localize_rid: RadioModelDict | None
-    localize_min_observers: int
+    controllers: list[dict[str, Any]]

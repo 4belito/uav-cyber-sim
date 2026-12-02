@@ -32,6 +32,8 @@ DATA_PATH = ROOT / "data"
 MISSIONS_PATH = DATA_PATH / "missions"
 RUNTIME_GAZEBO_MODELS = ROOT / "visualizer" / "gazebo" / "runtime_models"
 RUNTIME_GAZEBO_WORLDS = ROOT / "visualizer" / "gazebo" / "runtime_worlds"
+# helper binaries compiled on first use (`live_markers.py`'s marker bridge)
+RUNTIME_GAZEBO_BIN = ROOT / "visualizer" / "gazebo" / "runtime_bin"
 
 
 class VehPort(IntEnum):

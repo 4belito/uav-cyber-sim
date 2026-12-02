@@ -14,9 +14,11 @@ from simulator.config import (
     ARDU_LOGS_PATH,
     DATA_PATH,
     LOGS_PATH,
+    MISSIONS_PATH,
     RUNTIME_GAZEBO_MODELS,
     RUNTIME_GAZEBO_WORLDS,
 )
+from simulator.helpers.processes import PROCESS_REGISTRY, stop_registered
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,6 +39,8 @@ ALL_PROCESSES = [
     "gzserver",
     "gzclient",
     "QGroundControl",
+    # Live Gazebo markers (`simulator/visualizer/gazebo/live_markers.py`).
+    "marker_bridge",
     # ADS-B virtual serial cable.
     "socat",
 ]
@@ -54,8 +58,10 @@ def graceful_terminate(patterns: list[str], grace: float = 2.0) -> None:
     """
     Send SIGTERM to matching processes and wait up to `grace`s for them to go.
 
-    Lets a process that catches SIGTERM (see `simulator.runtime.shutdown.
-    SignalShutdown`) wind down its work loops and flush before a harder
+    Name-based fallback for processes missing from the process registry (see
+    `simulator.helpers.processes.terminate_groups` for the registered ones).
+    Lets a managed process (see `simulator.helpers.shutdown.ManagedProcess`)
+    wind down its work loops and flush before a harder
     `kill_processes` sweep arrives. Processes without a handler just exit on the
     default SIGTERM action; any still alive once `grace` elapses are left for
     the SIGKILL sweep. Matching is by `pkill -f`, so a pattern reaches the real
@@ -105,12 +111,40 @@ def del_folder(path: Path):
         shutil.rmtree(path)
 
 
+# Entries kept by `reset_run_outputs`: inputs written *before* a launch (plans
+# save their mission files while the scenario is being built) and the process
+# registry, which may still list another live kernel's processes.
+RUN_INPUTS: frozenset[Path] = frozenset({MISSIONS_PATH, PROCESS_REGISTRY})
+
+
+def reset_run_outputs() -> None:
+    """
+    Delete every output of a previous run from `data/`, `logs/` and the SITL logs.
+
+    Loggers append, so without this a second launch in the same kernel (without
+    re-running `clean()`) would mix two runs in one file. Inputs (`RUN_INPUTS`)
+    are kept. The processes that wrote the outputs must already be stopped.
+    """
+    for folder in (DATA_PATH, LOGS_PATH):
+        if not folder.exists():
+            continue
+        for entry in folder.iterdir():
+            if entry in RUN_INPUTS:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+    del_folder(ARDU_LOGS_PATH)
+    for folder in (DATA_PATH, LOGS_PATH, ARDU_LOGS_PATH):
+        folder.mkdir(parents=True, exist_ok=True)
+
+
 def _close_oracles() -> None:
     """Close all active Oracle ZMQ contexts in the current kernel."""
-    from simulator.oracle import _active  # avoid circular import at module level
+    from simulator.oracle import Oracle
 
-    for oracle in list(_active):
-        oracle.close()
+    Oracle.close_active_instances()
 
 
 def _kill_stale_sim_sockets(
@@ -139,10 +173,18 @@ def clean(
     del_folders: list[Path] | None = None,
     reset_folders: list[Path] = ALL_FOLDERS,
 ) -> None:
-    """End the simulation and free all ports it used."""
+    """
+    End the simulation and free all ports it used.
+
+    Every registered process group (see `simulator.helpers.processes`) is
+    stopped gracefully first, whoever launched it, so processes still running
+    flush their data and QGroundControl/Gazebo exit cleanly; the name-based
+    SIGKILL sweep then catches anything unregistered.
+    """
     if del_folders is None:
         del_folders = []
     _close_oracles()
+    stop_registered()
     kill_processes(victim_processes)
     _kill_stale_sim_sockets()
     clean_adsb_ptys()

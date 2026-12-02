@@ -1,9 +1,15 @@
-# Remote ID Spoofer Localization (RSSI)
+# Remote ID Spoofer Localization (RSSI and Doppler)
 
 How cybersim locates a Remote ID transmitter from the physical signal it sends,
-not from what its beacon claims. Notebook `17-rid_spoofer_localization.ipynb`
-replays the `rid_localization/` scenario `configs/rssi_localization_4obs.yaml`
-with real SITL copters. `rid_localization/` is a git subtree of the separate
+not from what its beacon claims. Two notebooks replay `rid_localization/`
+scenarios with real SITL copters:
+
+- `17-rid_spoofer_localization.ipynb`: RSSI, `configs/rssi_localization_4obs.yaml`;
+- `17-rid_spoofer_localization_city.ipynb`: the same RSSI method in the city
+  world, with the live Gazebo localization overlay;
+- `18-rid_spoofer_doppler_game.ipynb`: Doppler, the 4-case closed-loop game
+  (`scripts/differential_game/run_closed_loop_ukf_suite.py`); see "Doppler game"
+  below. `rid_localization/` is a git subtree of the separate
 `Abenezergirma/remote_id_localization` repo. It is kept independent, with its
 own `.venv`, and cybersim does not import it: the few algorithms used here are
 ported into `simulator/`.
@@ -11,34 +17,62 @@ ported into `simulator/`.
 ## Data flow
 
 ```text
-spoofer Logic --RIDFrame(rid=possibly fake RID, true_enu_pos)--> Oracle
-  Oracle (channel): rssi = RadioModel.rssi_dbm(|true_tx - true_rx|)
-                    -> relays RIDData with rssi_dbm set (true position stripped)
-observer Logic (report_rid_rssi=True): RIDManager on_beacon -> report_rid_rssi
-  -> DEBUG_VECT name="RID_RSSI", time_usec=beacon send time, x=rssi, y=tx sysid
-GCS (SimGCS.localize_rid=RadioModel): RIDLocalizer
-  groups reports by (tx sysid, beacon time); once 4 observers have one beacon:
-  range = RadioModel.range_m(rssi), position = multilaterate(observers, ranges)
+spoofer Logic --RIDFrame(beacon=possibly fake, true_enu_pos, true_enu_vel)--> Oracle
+  Oracle (channel): keeps true state private; builds per-observer
+                    RIDReception(beacon, rssi_dbm, doppler_hz)
+observer Logic (report_rid_rx=True): RIDManager on_reception -> report_rid_rx
+  -> DEBUG_VECT name="RID_RX", time_usec=beacon send time,
+     x=rssi, y=tx sysid, z=doppler
+GCS (SimGCS.add(RSSILocalization|DopplerLocalization)): LocalizationController -> RIDLocalizer(estimator)
+  groups reports by (tx sysid, beacon time); once estimator.min_observers have
+  one beacon, the estimator solves it:
+    "rssi":    RSSIMultilateration (range_m + multilaterate, >= 4 observers)
+    "doppler": DopplerUKF (per-transmitter UKF, >= 3 observers)
   -> data/rid_estimates_<gcs>.jsonl (SimGCS.rid_estimates())
 ```
 
-RSSI is computed at the Oracle because it depends on the transmitter's
-**true** position, and only the channel model may know that. Receivers get a
-number, nothing more, so observer and GCS code cannot cheat.
+`RIDData` contains only the broadcast fields, which may be spoofed. The
+sender-to-Oracle `RIDFrame` carries that beacon separately from simulator truth.
+The Oracle uses truth to compute receiver-specific channel measurements, then
+relays an `RIDReception` containing the beacon and those measurements—never the
+true positions or velocities. Observer and GCS code therefore cannot access the
+Oracle's ground truth through a reception.
 
 ## Where the code lives
 
 | Piece | File | Role |
 |---|---|---|
-| Radio model | `simulator/entities/radio.py` | `RadioModel`: log-distance path loss (`rssi_dbm`) and its inverse (`range_m`). Port of `propagation/log_distance.py` + `localization/rssi_range.py`. |
-| Uplink frame | `simulator/entities/riddata.py` | `RIDFrame(rid, true_enu_pos)` is sent Logic → Oracle only. `RIDData.rssi_dbm` is set only by the channel. |
-| Channel | `simulator/oracle.py` | `Oracle(radio=..., seed=...)`; `_received_copy` adds the RSSI each receiver measures. |
-| Observer reporting | `simulator/runtime/vehicle/rssi_reporter.py` | `report_rid_rssi`, passed by `logic.py` as `RIDManager(on_beacon=...)`, runs on the RID receive thread as each beacon arrives, sends via `MAVLinkManager.send_to_gcs` (locked against the telemetry forwarder). |
-| Estimator | `simulator/runtime/rid_localizer.py` | `multilaterate` (port of `RangeMultilateration`), `RIDLocalizer`, `RIDEstimate`, `localization_metrics`. |
-| GCS hook | `simulator/gcs.py` | `_feed_localizer`: routes `GLOBAL_POSITION_INT` + `DEBUG_VECT RID_RSSI`. |
+| Radio model | `simulator/entities/radio.py` | `RadioModel`: log-distance path loss (`rssi_dbm`) and its inverse (`range_m`), and one-way Doppler (`doppler_hz`, noise `doppler_noise_std_hz`). Ports of `propagation/log_distance.py`, `localization/rssi_range.py`, `sensors/doppler.py`. |
+| Beacon | `simulator/entities/riddata.py` | `RIDData` contains only spoofable broadcast claims. |
+| Uplink frame | `simulator/entities/riddata.py` | `RIDFrame(beacon, true_enu_pos, true_enu_vel)` is sent Logic → Oracle only; truth is not relayed. |
+| Reception | `simulator/entities/riddata.py` | `RIDReception(beacon, rssi_dbm, doppler_hz)` keeps receiver-side measurements separate from the beacon. |
+| Channel | `simulator/oracle.py` | `Oracle(radio=..., seed=...)`; `_received_copy` adds the RSSI and Doppler each receiver measures. |
+| Observer reporting | `simulator/runtime/vehicle/rx_reporter.py` | `report_rid_rx`, passed by `logic.py` as `RIDManager(on_reception=...)`, runs on the RID receive thread, reports the measurements from each `RIDReception` via `MAVLinkManager.send_to_gcs` (locked against the telemetry forwarder). |
+| Config | `simulator/localization/config.py` | `RSSILocalization(radio, min_observers, range_std_m)` / `DopplerLocalization(radio, ukf, start_on_demand)` — GCS controller specs (`simulator.control.ControllerSpec`, added with `SimGCS.add`, at most one per GCS); each holds only its method's options and builds its estimator (`make_estimator`). |
+| Localizer | `simulator/localization/localizer.py`, `estimate.py`, `rssi.py`, `metrics.py` | `RIDLocalizer(estimator)` (grouping, expiry, JSONL); `Reception`, `BeaconEstimator` protocol, `RIDEstimate` (scalar `std_m` and optional position covariance; `read_rid_estimates`); `RSSIMultilateration` (+ `multilaterate`, port of `RangeMultilateration`); `localization_metrics`. All re-exported from `simulator.localization`. |
+| Doppler UKF | `simulator/localization/doppler.py` | `DopplerUKF` (a `BeaconEstimator`, one filter per transmitter; `latest()`, `start()`), `UKFSettings`. Port of `differential_game/ukf_doppler.py` (matches to ~1e-9). |
+| GCS hook | `simulator/localization/controller.py` | `LocalizationController.feed`: routes `GLOBAL_POSITION_INT` + `DEBUG_VECT RID_RX` from every monitored vehicle. |
 | Flight paths | `simulator/planner/trajectories.py`, `planner/plans/trajectory.py` | `CircularTrajectory` / `LinearTrajectory` (same parameters as the YAML `trajectory` blocks). `TrajectoryPlan`: `Plan.start_at` (fly to the start point and hold until `start_time_s`), then `make_follow_trajectory`. `Plan.start_at` is the shared building block; `GuidedWaypointPlan(start_time_s=...)` uses it too. |
 | Path following | `simulator/planner/actions/navigation.py` | `FollowTrajectory`: sends `p(t)` plus a velocity feed-forward. It subclasses `PeriodicTargetStep`, the shared loop that re-sends a moving target; `PursueStep` (pursuit plan) uses the same base. |
 | Timed truth | `simulator/helpers/logging/log_reader.py` | `read_true_track_timed`: true track plus boot time, on the same clock as `RIDEstimate.t`. |
+
+## Gazebo localization visualization
+
+`Gazebo(show_localization=True)` enables automatic overlays during
+`Simulator.run()` for every GCS with a `LocalizationSpec`. Each overlay follows
+all transmitter sysids that GCS estimates and draws observer-colored dashed
+rays from its `report_rid_rx` vehicles. `show_localization=False` disables the
+overlays; `show_localization_ranges=True` additionally draws the observer range
+spheres.
+
+Each estimate includes an optional `position_covariance_m2` in its JSONL record.
+RSSI multilateration approximates it from the local observer geometry, RSSI
+noise, and `RSSILocalization.range_std_m` (additional range error such as stale
+observer telemetry). The Doppler UKF supplies its position block from the filter
+covariance. The overlay renders a 95% 3-D covariance ellipsoid using the
+$\\chi^2_{3,0.95}$ scale, rather than reducing directional uncertainty to a
+sphere. `std_m = \\sqrt{\\operatorname{tr}(P)}` remains for summaries and older
+consumers; estimates without covariance use the legacy isotropic fallback.
 
 ## Behaviors worth knowing
 
@@ -98,4 +132,52 @@ number, nothing more, so observer and GCS code cannot cheat.
 Pairing RSSI with the observer's position at beacon time; RSSI noise/bias
 experiments (`RadioModel.noise_std_db` + `Oracle(seed=...)` already exist);
 spoof detection by comparing the claimed position with the estimate; a solver
-for 3 observers; Doppler / AoA sensors.
+for 3 observers; AoA sensors.
+
+## Doppler game (notebook 18)
+
+Replicates `run_closed_loop_ukf_suite.py`: 3 observers + 1 spoofer, re-planning
+every 2 s over an 8 s horizon. Each side is optimal (iLQ best response on the
+Doppler Fisher information, `-logdet(J) + γ‖u‖²`) or random (`0.6·N(0, I)`
+acceleration held 2 s), giving 4 cases (`Case`). The model, solver and planners
+in `simulator/localization/game/` are numpy ports generalized to N observers; the iLQ solver
+is bit-identical to the reference.
+
+| Piece | File | Role |
+|---|---|---|
+| Game model | `simulator/localization/game/model.py` | `GameParameters`, point-mass `step`/`rollout`, `fim`, `stage_cost`, `joint_state`. |
+| iLQ solver | `simulator/localization/game/ilq.py` | `observer_best_response`, `spoofer_best_response`, `zero_sum`. |
+| Policies | `simulator/localization/game/policy.py` | `Case`, `GameSettings` (incl. `scale`), `Planner`, `PlannedPath`. |
+| Live re-planning | `simulator/localization/game/player.py` | `GamePlayer` thread + **worker process**, `PathHolder`, `gpi_state`. |
+| Path following | `simulator/planner/actions/navigation.py` | `FollowPlan(PeriodicTargetStep)`: setpoints from the latest plan. |
+| Spoofer side | `simulator/planner/plans/game.py` | `GamePlan(side="spoofer")`: `PlaySpoofer` plans from its own state and the observers' RID (`bind_rid_getter`). |
+| Observer side | `simulator/runtime/gcs_game.py`, `simulator/localization/game/observer.py` | `GamePlan(side="observers")` holds; the GCS's `ObserverGameController` (built from an `ObserverGame` controller spec, added after a `DopplerLocalization(start_on_demand=True)`) plans from that UKF, starts it at the game start, and commands the observers through `VehicleCommander`s (shared with `InterventionRunner`). |
+
+Behaviors worth knowing:
+
+- **Information model is decentralized** (the suite is one central loop): the
+  GCS plans observers from its UKF estimate; the spoofer plans from its true
+  state and the observers' RID; a best response assumes the opponent keeps
+  constant velocity; in `zero_sum` each side solves the joint game itself.
+- **Planning runs in a worker process.** One iLQ solve is ~1.2 s of CPU. On a
+  thread it held the GIL ~60% of the time: the GCS dropped ~35% of RID_RX
+  reports (UDP overflow) and the spoofer's Logic published ~60% of its beacons.
+  With `multiprocessing` ("spawn") the host never stalls.
+- **The UKF starts when the game starts** (`DopplerUKF(active=False)` +
+  `start()` from the controller), as in the suite. Started at the first beacon
+  on the ground, it ran ~75 s with all Doppler shifts ≈ 0 (position
+  unobservable), drifted ~100 m and became overconfident.
+- **Real copters need `UKFSettings.velocity_std_mps` (~0.15 m/s).** The Doppler
+  the Oracle computes and the one implied by GCS telemetry differ (sampling
+  times, jitter): median ~1.3 Hz, p90 ~5 Hz during the game. The suite assumes
+  perfect knowledge (0).
+- **`SCALE` works for planning but costs Doppler accuracy.** `GameSettings.scale`
+  makes planners solve in full-scale units (exact; the solver has absolute
+  constants), but copter velocity jitter does not scale, so Doppler SNR drops
+  ~1/SCALE. One zero-sum run: ~4 m final error at `SCALE = 1`, ~25 m at 0.1. Use
+  `SCALE = 1` for results.
+- **The closed loop is chaotic:** a 1e-9 perturbation changes the optimal cases
+  by several metres (offline check), so compare cases over several runs.
+- **Re-broadcast beacons:** a beacon is re-sent unchanged when no new fix came
+  in; `read_sent_beacon_times` returns distinct send times.
+

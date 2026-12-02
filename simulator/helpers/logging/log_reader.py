@@ -51,23 +51,27 @@ def read_sim_epoch(msgs_dir: Path, sysid: int) -> float | None:
 
 def read_sent_beacon_times(msgs_dir: Path, sysid: int) -> list[float]:
     """
-    Return the send times (s, the vehicle's sim clock) of every Remote ID beacon it
-    broadcast, from its `rid_out` log records.
+    Return the send times (s, the vehicle's sim clock) of every distinct Remote ID
+    beacon it broadcast, sorted, from its `rid_out` log records.
 
     Each is the beacon's `last_update`, the same value a `RIDEstimate.t` of that
-    beacon carries. Beacons go out on a wall-clock timer, so when the sim runs
-    slower than real time there are more per sim second than the nominal rate.
-    Empty if the log is missing.
+    beacon carries. A beacon is re-broadcast unchanged when no new position fix
+    arrived since the last one; those repeats share the timestamp and count once.
+    Beacons go out on a wall-clock timer, so when the sim runs slower than real
+    time there are more per sim second than the nominal rate. Empty if the log
+    is missing.
     """
     log_path = msgs_dir / f"veh_{sysid}.jsonl"
     if not log_path.exists():
         return []
     with log_path.open() as f:
-        return [
-            float(record["data"]["last_update"])
-            for record in map(json.loads, f)
-            if record.get("type") == "rid_out"
-        ]
+        return sorted(
+            {
+                float(record["data"]["last_update"])
+                for record in map(json.loads, f)
+                if record.get("type") == "rid_out"
+            }
+        )
 
 
 def read_true_track_timed(

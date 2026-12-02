@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
 import pickle
@@ -11,7 +10,7 @@ import subprocess
 import threading
 import time
 import unicodedata
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -19,8 +18,11 @@ import zmq
 from matplotlib.colors import to_rgb
 
 from simulator.config import DATA_PATH, Color, SimPort, VehPort
+from simulator.entities.riddata import RIDReception
 from simulator.helpers.connections import create_zmq_socket, create_zmq_sockets
+from simulator.helpers.connections.mavlink.streams import make_json_safe
 from simulator.helpers.coordinates import ENU
+from simulator.helpers.logging.data_logger import DataLogger
 from simulator.helpers.logging.log_reader import read_true_track
 from simulator.runtime.grid import Grid
 
@@ -56,9 +58,6 @@ RX_LOOP_SLEEP = 0.10
 # A worker still busy past this is wedged; the run is ending anyway.
 THREAD_JOIN_TIMEOUT = 2.0
 
-# Active instances, so clean() can reach them.
-_active: set["Oracle"] = set()
-
 
 def _legend_safe(name: str) -> str:
     """
@@ -86,6 +85,8 @@ class Oracle:
     positions, and listens for plan-completion signals.
     """
 
+    _active: ClassVar[set[Oracle]] = set()
+
     def __init__(
         self,
         transmission_range: float = 100.0,
@@ -111,21 +112,25 @@ class Oracle:
           The transmit half of the same model as `transmission_range`; the
           Simulator passes it to each vehicle's logic process.
         * `record_positions` — keep each vehicle's Remote ID track for
-          `plot_trajectories`; covers every vehicle, GCS-monitored or not.
+          `plot_trajectories`; covers every vehicle, GCS-monitored or not. It
+          also logs the Oracle's view of the radio channel to
+          `data/oracle/veh_<sysid>.jsonl`: every beacon received from that
+          vehicle (`rid_tx`: as broadcast, plus its true position/velocity)
+          and, with a `radio` model, every copy delivered to a receiver
+          (`rid_rx`: receiver, RSSI, Doppler).
         * `network_sim` — relay Remote ID through the external `uli-net-sim` RF
           model instead of the plain range check. Needs that tool installed at
           `/usr/uli-net-sim`; the range check is used when it is off.
         * `radio` — a `RadioModel` for the Remote ID physical layer: the
-          physics of every link (one model for all vehicles). When set,
-          every relayed beacon carries `rssi_dbm`, the signal strength its
-          receiver measures, computed from the *true* positions of both
-          vehicles. This is what lets observers localize a spoofer. `None`
-          relays beacons without RSSI. Not supported together with
-          `network_sim`. Note: whether a beacon is heard at all is still
-          decided by `transmission_range` between *broadcast* positions, so a
-          spoofer claiming a far-away position needs a range large enough to
-          cover it.
-        * `seed` — seeds the RSSI noise when `radio.noise_std_db > 0`.
+          physics of every link (one model for all vehicles). When set, each
+          received `RIDReception` contains Oracle-computed RSSI and Doppler
+          measurements, based on the *true* positions and velocities of both
+          vehicles. These are separate from the possibly spoofed beacon. With
+          no radio model, receptions have no measurements. Not supported
+          together with `network_sim`. Whether a beacon is heard at all is
+          still decided by `transmission_range` between *broadcast* positions.
+        * `seed` — seeds the measurement noise (RSSI and Doppler) when the
+          radio model has any.
 
         Settings that cross a process boundary (heartbeat and stream rates, SITL
         speedup) are not here — they live in `simulator.params.simulation`,
@@ -139,10 +144,12 @@ class Oracle:
         if radio is not None and network_sim:
             raise ValueError("`radio` is not supported together with `network_sim`")
         self.radio = radio
+        self.seed = seed
         self._rng = np.random.default_rng(seed)
-        # Latest *true* position of each vehicle, from its `RIDFrame`s; the
-        # channel model needs it and nothing else may see it.
+        # Latest *true* position and velocity of each vehicle, from its
+        # `RIDFrame`s; the channel model needs them and nothing else may see them.
         self._true_pos: dict[int, ENU] = {}
+        self._true_vel: dict[int, ENU] = {}
         # `paths` is the *transmitted* RID track (an attacker's spoofed position);
         # `true_paths` is the real one, filled on demand by `load_true_paths`.
         self.paths: dict[int, ENUs] = {}
@@ -173,6 +180,8 @@ class Oracle:
         self.stop_sys: dict[int, threading.Event] = {}
         self.stop_gcs: dict[str, threading.Event] = {}
         self.rid_locks: dict[int, threading.Lock] = {}
+        # Channel log, one per transmitting vehicle (see `record_positions`).
+        self._channel_logs: dict[int, DataLogger] = {}
 
     def add_vehicle(self, vehicle: SimVehicle) -> None:
         """
@@ -263,7 +272,7 @@ class Oracle:
         self.done_sock = create_zmq_socket(
             self._zmq_ctx, zmq.ROUTER, SimPort.ORC_DONE, offset=port_offset
         )
-        _active.add(self)
+        type(self)._active.add(self)
 
         # Threads
         self.rid_in_threads = {
@@ -280,6 +289,11 @@ class Oracle:
         self.stop_sys = {sysid: threading.Event() for sysid in self.sysids}
         self.stop_gcs = {gcs_name: threading.Event() for gcs_name in self.gcss}
         self.rid_locks = {sysid: threading.Lock() for sysid in self.sysids}
+        if self.record_positions:
+            self._channel_logs = {
+                sysid: DataLogger(path=DATA_PATH / "oracle", sysid=sysid)
+                for sysid in self.sysids
+            }
         self._bound = True
 
     def wait_done(self):
@@ -421,6 +435,8 @@ class Oracle:
         ):
             if thread.is_alive():
                 thread.join(timeout=THREAD_JOIN_TIMEOUT)
+        for channel_log in self._channel_logs.values():
+            channel_log.flush()  # readable right after `run` returns
 
     def close(self) -> None:
         """Close all ZMQ sockets and terminate the context."""
@@ -430,15 +446,24 @@ class Oracle:
         # is what leaves a kernel with wedged workers.
         self.stop()
         self._zmq_ctx.destroy(linger=0)
-        _active.discard(self)
+        for channel_log in self._channel_logs.values():
+            channel_log.close()
+        type(self)._active.discard(self)
+
+    @classmethod
+    def close_active_instances(cls) -> None:
+        """Close bound Oracles for the global `clean()` helper."""
+        for oracle in tuple(cls._active):
+            oracle.close()
 
     def update_rid(self, sysid: int):
         """Receive Remote ID messages from one Vehicle and update the store."""
         while not self.stop_sys[sysid].is_set():
             try:
                 frame: RIDFrame = self.rid_in_socks[sysid].recv_pyobj()
-                rid = frame.rid
+                rid = frame.beacon
                 self._true_pos[sysid] = frame.true_enu_pos
+                self._true_vel[sysid] = frame.true_enu_vel
                 if rid.last_update > self._sim_now:
                     self._sim_now = rid.last_update  # running max; see `_wait_for`
                 # lat/lon 0,0 is "no EKF fix yet", not a position — it would
@@ -446,6 +471,16 @@ class Oracle:
                 has_fix = not (rid.gra_pos.lat == 0.0 and rid.gra_pos.lon == 0.0)
                 if self.record_positions and has_fix:
                     self.paths.setdefault(sysid, []).append(rid.enu_pos)
+                channel_log = self._channel_logs.get(sysid)
+                if channel_log is not None:
+                    channel_log.write(
+                        {
+                            "type": "rid_tx",
+                            "rid": make_json_safe(rid.to_dict()),
+                            "true_enu_pos": frame.true_enu_pos._asdict(),
+                            "true_enu_vel": frame.true_enu_vel._asdict(),
+                        }
+                    )
                 if sysid in self._seen_in_grid:
                     self.grid.update(sysid, rid)
                 else:
@@ -459,29 +494,33 @@ class Oracle:
 
     def _received_copy(
         self, rid: RIDData, tx_sysid: int, rx_sysid: int
-    ) -> RIDData | None:
+    ) -> RIDReception | None:
         """
-        Return the beacon `rid` as vehicle `rx_sysid` receives it.
+        Return the beacon and channel measurements received by `rx_sysid`.
 
-        Without a radio model the broadcast is delivered as-is. With one, the copy
-        carries the RSSI the receiver measures, computed from the *true* positions
-        of both ends (a spoofed `rid.enu_pos` does not fool physics). `None` when
-        either true position is not known yet, so no beacon without RSSI slips out.
+        Without a radio model, measurements are absent. With one, RSSI and Doppler
+        come from the *true* positions and velocities of both ends; a spoofed
+        beacon position does not alter the simulated physics. Return `None` until
+        both vehicles' true states are known.
         """
         if self.radio is None:
-            return rid
-        tx_pos = self._true_pos.get(tx_sysid)
-        rx_pos = self._true_pos.get(rx_sysid)
-        if tx_pos is None or rx_pos is None:
+            return RIDReception(beacon=rid)
+        tx_pos, tx_vel = self._true_pos.get(tx_sysid), self._true_vel.get(tx_sysid)
+        rx_pos, rx_vel = self._true_pos.get(rx_sysid), self._true_vel.get(rx_sysid)
+        if tx_pos is None or tx_vel is None or rx_pos is None or rx_vel is None:
             return None
-        rssi = self.radio.rssi_dbm(ENU.distance(tx_pos, rx_pos), self._rng)
-        return dataclasses.replace(rid, rssi_dbm=rssi)
+        return RIDReception(
+            beacon=rid,
+            rssi_dbm=self.radio.rssi_dbm(ENU.distance(tx_pos, rx_pos), self._rng),
+            doppler_hz=self.radio.doppler_hz(tx_pos, tx_vel, rx_pos, rx_vel, self._rng),
+        )
 
     def retransmit_rid(self, sysid: int):
         """Retransmit Remote IDs to neighbor Vehicles (one-shot per update)."""
         if not self.rid_enabled:
             logging.info(f"Remote ID relay disabled: vehicle {sysid} sends only")
             return
+        channel_log = self._channel_logs.get(sysid)
         while not self.stop_sys[sysid].is_set():
             if sysid not in self._seen_in_grid:
                 time.sleep(TX_LOOP_SLEEP)
@@ -569,19 +608,41 @@ class Oracle:
                             )
                         ):
                             with self.rid_locks[o_sysid]:
-                                self.rid_out_socks[o_sysid].send_pyobj(rid)  # type: ignore
+                                rid_out_sock = self.rid_out_socks[o_sysid]
+                                network_reception = RIDReception(beacon=rid)
+                                rid_out_sock.send_pyobj(network_reception)  # type: ignore
                 else:
                     for o_sysid in self.grid.iter_neighbors_within(
                         sysid, rid.enu_pos, radius=self.transmission_range
                     ):
-                        rx_rid = self._received_copy(rid, sysid, o_sysid)
-                        if rx_rid is None:
+                        reception = self._received_copy(rid, sysid, o_sysid)
+                        if reception is None:
                             continue
+                        if self.radio is not None and channel_log is not None:
+                            channel_log.write(
+                                {
+                                    "type": "rid_rx",
+                                    "rx_sysid": o_sysid,
+                                    "t": reception.beacon.last_update,
+                                    "rssi_dbm": reception.rssi_dbm,
+                                    "doppler_hz": reception.doppler_hz,
+                                }
+                            )
                         with self.rid_locks[o_sysid]:
-                            self.rid_out_socks[o_sysid].send_pyobj(rx_rid)  # type: ignore
+                            self.rid_out_socks[o_sysid].send_pyobj(reception)  # type: ignore
             except Exception as e:
                 logging.error(f"Retransmit error for {sysid} of type {type(e)}: {e}")
             time.sleep(TX_LOOP_SLEEP)
+
+    def true_position(self, sysid: int) -> ENU | None:
+        """
+        Return vehicle `sysid`'s latest **true** position (ENU), if any yet.
+
+        Ground truth for visualization and scoring only (e.g. the live
+        `LocalizationOverlay`); never hand it to a GCS or a vehicle. `None`
+        until the Oracle has received the vehicle's first Remote ID frame.
+        """
+        return self._true_pos.get(sysid)
 
     def load_true_paths(self) -> dict[int, ENUs]:
         """

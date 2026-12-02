@@ -8,6 +8,8 @@ Includes:
 - PeriodicTargetStep: base for steps that keep re-sending a moving target
   (pursuit, trajectory following).
 - FollowTrajectory / make_follow_trajectory: track a time-parameterized path.
+- FollowPlan: track the path a game side keeps re-planning
+  (`simulator.localization.game`).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from simulator.planner.step import Step
 
 if TYPE_CHECKING:
     from simulator.config import Firmware
+    from simulator.localization.game.player import PathHolder
     from simulator.planner.trajectories import Trajectory
 
 # A position target, optionally with a velocity feed-forward (ENU, m and m/s).
@@ -278,3 +281,36 @@ def make_follow_trajectory(
     action = Action[Step](name=name, emoji=name.emoji)
     action.add(FollowTrajectory(trajectory, duration_s, update_interval))
     return action
+
+
+class FollowPlan(PeriodicTargetStep):
+    """
+    Track the planned path a game side keeps re-planning, for `duration_s`.
+
+    Every `update_interval` it reads the latest `PlannedPath` from `holder`
+    (published by a `GamePlayer` thread) and sends its position and velocity at
+    the vehicle's current sim time. Until the first plan arrives it sends
+    nothing, so the vehicle holds where it is.
+    """
+
+    def __init__(
+        self, holder: PathHolder, duration_s: float, update_interval: float = 0.1
+    ) -> None:
+        super().__init__(
+            name=f"follow game plan for {duration_s:g}s",
+            update_interval=update_interval,
+        )
+        self.holder = holder
+        self.duration_s = duration_s
+
+    def next_target(self, t: float) -> Target | None:
+        """Return the latest plan's setpoint at the current sim time."""
+        path = self.holder.get()
+        now = self.mav_manager.state.sim_time_s()
+        if path is None or now is None:
+            return None
+        return path.at(now)
+
+    def is_done(self, t: float) -> bool:
+        """Return whether `duration_s` has elapsed."""
+        return t >= self.duration_s

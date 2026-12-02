@@ -19,6 +19,10 @@ Dev container is available in [.devcontainer/Dockerfile](.devcontainer/Dockerfil
 
 A prebuilt image can also be run directly via the [Makefile](Makefile) (`make pull`, `make run`, or `make vnc-run` for a remote TurboVNC display) instead of building the dev container locally.
 
+## Editing Workflow
+
+- Prefer the VS Code edit tool that presents changes for review and lets the user keep or undo them. If it is unavailable, briefly notify the user that direct workspace edits will be used, then proceed and show the resulting diff. Do not repeatedly ask for permission to use this fallback.
+
 ## Running Simulations
 
 ```bash
@@ -32,7 +36,7 @@ python run.py --visualizer gazebo
 python run.py --visualizer QGroundControl
 ```
 
-Jupyter notebooks in the root are the primary way to run simulations, numbered by complexity/theme: `1-*`/`2-*` single-vehicle basics, `3-*` fleets, `4-*`/`5-*` GCS monitoring and intervention, `6-*` collision avoidance, `7-*` pursuit-evasion, `8-*` Remote ID spoofing, `9-*` through `16-*` MITM attacks (passthrough, blackout, fleet hijack, GCS spoofing, hijack-pursuit, stealth hijack, ghost-mission/naive data injection), `17-*` Remote ID spoofer localization (observer RSSI → GCS multilateration, replicating `rid_localization/`).
+Jupyter notebooks in the root are the primary way to run simulations, numbered by complexity/theme: `1-*`/`2-*` single-vehicle basics, `3-*` fleets, `4-*`/`5-*` GCS monitoring and intervention, `6-*` collision avoidance, `7-*` pursuit-evasion, `8-*` Remote ID spoofing, `9-*` through `16-*` MITM attacks (passthrough, blackout, fleet hijack, GCS spoofing, hijack-pursuit, stealth hijack, ghost-mission/naive data injection), `17-*` Remote ID spoofer localization (observer RSSI → GCS multilateration, replicating `rid_localization/`); `17-*_city` stages it in `small_city_demo.world` with a live Gazebo overlay of the observers' joint fix (`LocalizationOverlay`), `18-*` Doppler localization game (3 observers vs. a spoofer, 4 optimal/random policy cases, GCS UKF).
 
 ## Linting and Type Checking
 
@@ -93,7 +97,7 @@ Port allocation is managed in [simulator/config.py](simulator/config.py) with pe
 | `Simulator` | `simulator/sim.py` | Orchestrates all processes; call `.launch()` |
 | `Oracle` | `simulator/oracle.py` | Global coordinator; call `.run()` to execute missions |
 | `SimVehicle` | `simulator/entities/simvehicle.py` | Vehicle definition with plan |
-| `SimGCS` | `simulator/entities/simgcs.py` | GCS entity; explicit vehicle ownership via `.own()` (launches/controls) vs `.monitor()` (watches only) |
+| `SimGCS` | `simulator/entities/simgcs.py` | GCS entity; explicit vehicle ownership via `.own()` (launches/controls) vs `.monitor()` (watches only); controllers (interventions, RID localization, observer game) via `.add()` (`simulator/control/`) |
 | `GCS` | `simulator/gcs.py` | Ground control station process: telemetry monitoring |
 | `Logic` | `simulator/logic.py` | Per-vehicle MAVLink proxy + plan executor |
 
@@ -105,6 +109,7 @@ Plans live in [simulator/planner/plans/](simulator/planner/plans/):
 - `GuidedWaypointPlan` — waypoints sent one by one by Logic, the next once the previous is reached (GUIDED); optional `start_time_s` for a synchronized start
 - `TrajectoryPlan` — a continuous path `p(t)` tied to time (`CircularTrajectory`, `LinearTrajectory`), sampled every `update_interval` and sent with a velocity feed-forward; vehicles started together keep fixed relative timing
 - `PursuitPlan` — target not known in advance: re-read at runtime from another vehicle's Remote ID
+- `GamePlan` — one side of the Doppler localization game (`simulator/localization/game/`): the spoofer re-plans its own policy (iLQ or random) in a worker process; observers hold while their GCS steers them (`ObserverGameController`)
 - `InterventionPlan` — a GCS takes over an already-flying vehicle (no arm/takeoff), then holds, lands, or resumes the original mission
 
 Plans are composed of `Action` sequences (arm, takeoff, upload_mission, start_mission, land, etc.) defined in [simulator/planner/actions/](simulator/planner/actions/).
@@ -137,7 +142,7 @@ Detailed architecture notes, confirmed behaviors, known bugs and fixes live in [
 - [`copter-iris-sitl.md`](docs/context/copter-iris-sitl.md) — copter-iris frame: iris.json physics, copter-iris.parm, ROMFS auto-rebuild, trajectory equivalence vs gazebo-iris
 - [`gazebo-models.md`](docs/context/gazebo-models.md) — color template system (Jinja2), OGRE material scripts, physics/ardupilot/color_template layout, URI replacement pitfall
 - [`mitm-attacks.md`](docs/context/mitm-attacks.md) — MITM attack taxonomy: strategy classes (passthrough/blackout/intervention/hijack-pursuit/spoof-gcs/cloak-position/ghost-mission), StealthModeMask, and attack-family → notebook map
-- [`rid-localization.md`](docs/context/rid-localization.md) — RSSI spoofer localization: Oracle radio channel (RIDFrame/rssi_dbm), observer RSSI reports, GCS RIDLocalizer, TrajectoryPlan, broadcast-position range quirk, scoring window
+- [`rid-localization.md`](docs/context/rid-localization.md) — spoofer localization: Oracle radio channel (RIDFrame, rssi_dbm/doppler_hz), observer RID_RX reports, GCS RIDLocalizer with pluggable estimators (RSSI multilateration, Doppler UKF), TrajectoryPlan, the Doppler game (GamePlan, ObserverGameController, worker-process planning), broadcast-position range quirk, scoring window, SCALE caveat for Doppler
 - [`known-issues.md`](docs/context/known-issues.md) — fixed bugs and their root causes
 
 When a session uncovers something non-obvious worth preserving here — a bug's root cause, a subtle hardware/firmware/simulator behavior, a workaround for a specific issue — proactively ask the user for permission to add or update the relevant `docs/context/*.md` file before ending the task. Don't update these files silently or without being asked.

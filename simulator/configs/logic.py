@@ -17,8 +17,9 @@ class LogicConfig(TypedDict):
     - `rid_frequency` — Remote ID broadcast rate in Hz, set on the Oracle.
     - `spoof` — a serialized `SpoofProfile` for a spoofing vehicle; absent/None
       for an honest one (see `simulator.entities.spoof_profile`).
-    - `report_rid_rssi` — forward the RSSI of every received Remote ID beacon to
-      the GCSs as `DEBUG_VECT` `RID_RSSI` (see `SimVehicle.report_rid_rssi`).
+    - `report_rid_rx` — forward the RSSI and Doppler shift of every received
+      Remote ID beacon to the GCSs as `DEBUG_VECT` `RID_RX` (see
+      `SimVehicle.report_rid_rx`).
     """
 
     sysid: int
@@ -31,4 +32,4 @@ class LogicConfig(TypedDict):
     gcs_telem_ports: NotRequired[list[int]]
     rid_frequency: NotRequired[int]
     spoof: NotRequired[dict[str, Any] | None]
-    report_rid_rssi: NotRequired[bool]
+    report_rid_rx: NotRequired[bool]

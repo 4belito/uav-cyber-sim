@@ -7,9 +7,10 @@ listens on (the Oracle binds that port as a PUB, so extra subscribers are free).
 This models the attacker overhearing the Remote ID broadcasts the compromised
 drone receives — no cooperation from the Oracle is required.
 
-The sniffer caches the latest :class:`~simulator.entities.riddata.RIDData` per
-``sysid`` so a pursuit strategy can look up a moving target's position on demand,
-mirroring :meth:`~simulator.runtime.vehicle.rid_manager.RIDManager.get_latest`.
+The sniffer caches the beacon from the latest
+:class:`~simulator.entities.riddata.RIDReception` per ``sysid`` so a pursuit
+strategy can look up a moving target's claimed position on demand, mirroring
+:meth:`~simulator.runtime.vehicle.rid_manager.RIDManager.get_latest`.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from simulator.config import VehPort
 from simulator.helpers.connections import create_zmq_socket
 
 if TYPE_CHECKING:
-    from simulator.entities.riddata import RIDData
+    from simulator.entities.riddata import RIDData, RIDReception
 
 
 class RIDSniffer:
@@ -48,15 +49,16 @@ class RIDSniffer:
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                rid: RIDData = self._sock.recv_pyobj()  # type: ignore[assignment]
+                reception: RIDReception = self._sock.recv_pyobj()  # type: ignore[assignment]
             except zmq.Again:
                 time.sleep(0.001)
                 continue
             except Exception as exc:  # pragma: no cover - defensive
                 logging.error("MITM RID sniffer error: %s", exc)
                 continue
+            beacon = reception.beacon
             with self._lock:
-                self._latest[rid.sysid] = rid
+                self._latest[beacon.sysid] = beacon
 
     def latest(self, sysid: int) -> RIDData | None:
         """Return the most recently overheard RID for ``sysid`` (or ``None``)."""

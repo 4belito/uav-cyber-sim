@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, cast
 import zmq
 
 from simulator.config import SimPort, VehPort
-from simulator.entities.riddata import RIDData, RIDFrame
+from simulator.entities.riddata import RIDData, RIDFrame, RIDReception
 from simulator.helpers.connections import create_zmq_socket
 from simulator.helpers.connections.mavlink.streams import make_json_safe
 from simulator.helpers.coordinates import ENU, GRA
@@ -34,7 +34,7 @@ class RIDManager:
         - Publish RID data to the Oracle
         - Receive RID data from nearby UAVs
         - Forward received RID as ADS-B beacons
-        - Hand each received beacon to `on_beacon`, if given (e.g. RSSI reporting)
+        - Hand each `RIDReception` to `on_reception`, if given
         - Record RID input/output streams for dataset generation
     """
 
@@ -46,13 +46,13 @@ class RIDManager:
         gra_origin: GRA,
         data_logger: DataLogger | None = None,
         spoof: SpoofProfile | None = None,
-        on_beacon: Callable[[RIDData], None] | None = None,
+        on_reception: Callable[[RIDReception], None] | None = None,
     ) -> None:
         self.gra_origin = gra_origin
         self.sysid = sysid
         self.data: RIDData | None = None
         # Called from the receive thread with every beacon heard.
-        self.on_beacon = on_beacon
+        self.on_reception = on_reception
         self._latest: dict[int, RIDData] = {}
         self._lock = threading.Lock()  # protects self.data and self.pending
         self._stop = threading.Event()
@@ -104,15 +104,22 @@ class RIDManager:
         for t in self._threads:
             t.start()
 
-    def stop(self) -> None:
-        """Stop background threads and close all resources."""
+    def stop(self, report_done: bool = True) -> None:
+        """
+        Stop background threads and close all resources.
+
+        With `report_done` (a mission that ended on its own) the Oracle is told
+        this vehicle is done and its ACK awaited. A shutdown by signal passes
+        False: the Oracle is already winding down and no ACK would come.
+        """
         self._stop.set()
 
         for t in self._threads:
             t.join()
 
-        self._done_sock.send_string("DONE")  # type: ignore
-        self._wait_until_ack()
+        if report_done:
+            self._done_sock.send_string("DONE")  # type: ignore
+            self._wait_until_ack()
         self._in_sock.close(linger=0)
         self._out_sock.close(linger=0)
         self._adsb_out_sock.close(linger=0)
@@ -164,9 +171,13 @@ class RIDManager:
                 else:
                     logging.debug(f"SEND DATA RID({self.sysid}): {send_data}")
 
-                # The true position rides along for the Oracle's channel model
-                # (RSSI); the Oracle strips it before relaying to anyone.
-                frame = RIDFrame(rid=send_data, true_enu_pos=self.data.enu_pos)
+                # The true position and velocity ride along for the Oracle's
+                # channel model (RSSI, Doppler); it strips them before relaying.
+                frame = RIDFrame(
+                    beacon=send_data,
+                    true_enu_pos=self.data.enu_pos,
+                    true_enu_vel=self.data.enu_vel,
+                )
                 self._out_sock.send_pyobj(frame)  # type: ignore
                 self.pending = False
         if self.logger and send_data is not None:
@@ -185,20 +196,21 @@ class RIDManager:
         """Continuously receive RID data from nearby UAVs."""
         while not self._stop.is_set():
             try:
-                rid: RIDData = sock.recv_pyobj()  # type: ignore
+                reception: RIDReception = sock.recv_pyobj()  # type: ignore
+                rid = reception.beacon
                 self._latest[rid.sysid] = rid
                 logging.debug(f"Uav {self.sysid} received RID: {rid.sysid}")
                 beacon = rid_to_adsb_beacon(rid)
                 self._adsb_out_sock.send_pyobj(beacon)  # type: ignore
-                if self.on_beacon is not None:
-                    self.on_beacon(rid)
+                if self.on_reception is not None:
+                    self.on_reception(reception)
 
                 if self.logger:
                     self.logger.write(
                         {
                             "type": "rid_in",
                             "other_sysid": rid.sysid,
-                            "data": make_json_safe(rid.to_dict()),
+                            "data": make_json_safe(reception.to_dict()),
                         }
                     )
             except zmq.Again:

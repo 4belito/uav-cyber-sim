@@ -24,6 +24,7 @@ from simulator.helpers.connections import create_zmq_socket
 from simulator.helpers.connections.mavlink.conn import connect, send_heartbeat
 from simulator.helpers.connections.mavlink.enums import Autopilot, State, Type
 from simulator.helpers.logging.setup_log import setup_logging
+from simulator.helpers.shutdown import ManagedProcess, run_process
 
 if TYPE_CHECKING:
     from simulator.entities.adsb import ADSBBeacon
@@ -44,10 +45,11 @@ ADSB_FLAGS_VERTICAL_VELOCITY_VALID = 128
 
 
 # ADS-B injector
-class ADSBInjector:
+class ADSBInjector(ManagedProcess):
     """ADS-B device adapter: ZMQ ADSBBeacon -> MAVLink ADSB_VEHICLE -> serial."""
 
     def __init__(self, sysid: int, baudrate: int, port_offset: int):
+        super().__init__()
         self.uart = f"/tmp/adsb_{sysid}_injector"
         self.baudrate = baudrate
         self.port_offset = port_offset
@@ -77,6 +79,22 @@ class ADSBInjector:
         )
         self.mav = self.conn.mav
         logging.debug("[ADSB] Connected")
+
+    def run(self) -> None:
+        """Forward Oracle beacons to ArduPilot until asked to stop."""
+        self.connect()
+        last_heartbeat = 0.0
+        while not self.stopping:
+            now = time.time()
+            if now - last_heartbeat > 1.0:
+                self.send_heartbeat()
+                last_heartbeat = now
+            try:
+                beacon: ADSBBeacon = self.sub.recv_pyobj()
+                self.send_adsb_vehicle(beacon)
+            except zmq.Again:
+                pass  # recv timeout: re-check `stopping`
+        logging.debug("[ADSB] Stopping")
 
     def close(self) -> None:
         """Clean up connections."""
@@ -169,29 +187,7 @@ def main() -> None:
         port_offset=args.port_offset,
     )
 
-    try:
-        injector.connect()
-
-        last_heartbeat = 0.0
-
-        while True:
-            now = time.time()
-
-            if now - last_heartbeat > 1.0:
-                injector.send_heartbeat()
-                last_heartbeat = now
-
-            try:
-                beacon: ADSBBeacon = injector.sub.recv_pyobj()
-                injector.send_adsb_vehicle(beacon)
-            except zmq.Again:
-                pass
-
-    except KeyboardInterrupt:
-        logging.debug("\n[ADSB] Stopping")
-
-    finally:
-        injector.close()
+    run_process(injector)
 
 
 if __name__ == "__main__":

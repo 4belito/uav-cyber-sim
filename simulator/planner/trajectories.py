@@ -46,7 +46,30 @@ class LinearTrajectoryDict(TypedDict):
     velocity: list[float]
 
 
-TrajectoryDict = CircularTrajectoryDict | LinearTrajectoryDict
+class RunUpTrajectoryDict(TypedDict):
+    """JSON form of `RunUpTrajectory`."""
+
+    type: Literal["run_up"]
+    end: list[float]
+    velocity: list[float]
+    duration_s: float
+
+
+class BackAndForthTrajectoryDict(TypedDict):
+    """JSON form of `BackAndForthTrajectory`."""
+
+    type: Literal["back_and_forth"]
+    a: list[float]
+    b: list[float]
+    crossing_s: float
+
+
+TrajectoryDict = (
+    CircularTrajectoryDict
+    | LinearTrajectoryDict
+    | RunUpTrajectoryDict
+    | BackAndForthTrajectoryDict
+)
 
 
 class Trajectory(ABC):
@@ -90,6 +113,16 @@ class Trajectory(ABC):
                 speed=d["speed"],
                 initial_angle_deg=d["initial_angle_deg"],
                 clockwise=d["clockwise"],
+            )
+        if d["type"] == "back_and_forth":
+            return BackAndForthTrajectory(
+                a=ENU(*d["a"]), b=ENU(*d["b"]), crossing_s=d["crossing_s"]
+            )
+        if d["type"] == "run_up":
+            return RunUpTrajectory(
+                end=ENU(*d["end"]),
+                velocity=ENU(*d["velocity"]),
+                duration_s=d["duration_s"],
             )
         return LinearTrajectory(
             initial_position=ENU(*d["initial_position"]),
@@ -189,4 +222,111 @@ class LinearTrajectory(Trajectory):
             "type": "linear",
             "initial_position": list(self.initial_position),
             "velocity": list(self.velocity),
+        }
+
+
+@dataclass(frozen=True)
+class RunUpTrajectory(Trajectory):
+    """
+    Speed up from rest, in a straight line, to cross `end` at `velocity`.
+
+    Constant acceleration `velocity / duration_s` from rest: at `t =
+    duration_s` the reference is exactly at `end` moving at `velocity`. It
+    starts `velocity * duration_s / 2` behind `end` (`start`). After
+    `duration_s` it carries on at `velocity`, so a late hand-over still finds
+    the vehicle on course.
+    """
+
+    end: ENU
+    velocity: ENU
+    duration_s: float
+
+    def __post_init__(self) -> None:
+        """Validate the duration."""
+        if self.duration_s <= 0:
+            raise ValueError("duration_s must be positive")
+
+    def state_at(self, t: float) -> tuple[ENU, ENU]:
+        """Point and velocity at `t`: accelerating, then constant past the end."""
+        v, big_t = self.velocity, self.duration_s
+        if t >= big_t:
+            dt = t - big_t
+            return ENU(
+                self.end.x + v.x * dt, self.end.y + v.y * dt, self.end.z + v.z * dt
+            ), v
+        # p(t) = end - v·T/2 + (v/T)·t²/2,  v(t) = (v/T)·t
+        k = 0.5 * (t * t / big_t - big_t)
+        pos = ENU(self.end.x + v.x * k, self.end.y + v.y * k, self.end.z + v.z * k)
+        f = t / big_t
+        return pos, ENU(v.x * f, v.y * f, v.z * f)
+
+    @property
+    def max_speed(self) -> float:
+        """The speed at `end` (and after)."""
+        return self.velocity.norm()
+
+    def scaled(self, factor: float) -> Self:
+        """Return the run-up with end point and velocity scaled by `factor`."""
+        return replace(
+            self, end=self.end.scale(factor), velocity=self.velocity.scale(factor)
+        )
+
+    def to_dict(self) -> RunUpTrajectoryDict:
+        """Serialize for the plan spec."""
+        return {
+            "type": "run_up",
+            "end": list(self.end),
+            "velocity": list(self.velocity),
+            "duration_s": self.duration_s,
+        }
+
+
+@dataclass(frozen=True)
+class BackAndForthTrajectory(Trajectory):
+    """
+    Shuttle between `a` and `b` forever, one way every `crossing_s` seconds.
+
+    Eased at both ends: `p(t) = a + (b - a) * (1 - cos(pi t / crossing_s)) / 2`,
+    so the reference slows to a stop at `a` and `b` and turns around smoothly
+    (no instant velocity reversal for the autopilot to overshoot). It starts at
+    `a` at rest; the peak speed, mid-way, is `pi |b - a| / (2 crossing_s)`.
+    Defined for all `t`, so it suits a plan with no end
+    (`TrajectoryPlan(duration_s=math.inf)`).
+    """
+
+    a: ENU
+    b: ENU
+    crossing_s: float
+
+    def __post_init__(self) -> None:
+        """Validate the crossing time."""
+        if self.crossing_s <= 0:
+            raise ValueError("crossing_s must be positive")
+
+    def state_at(self, t: float) -> tuple[ENU, ENU]:
+        """Point and velocity at `t` on the eased shuttle."""
+        a, b = self.a, self.b
+        w = math.pi / self.crossing_s
+        f = 0.5 * (1.0 - math.cos(w * t))  # fraction of the way from a to b
+        df = 0.5 * w * math.sin(w * t)
+        pos = ENU(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f)
+        vel = ENU((b.x - a.x) * df, (b.y - a.y) * df, (b.z - a.z) * df)
+        return pos, vel
+
+    @property
+    def max_speed(self) -> float:
+        """The mid-way peak speed."""
+        return math.pi * ENU.distance(self.a, self.b) / (2.0 * self.crossing_s)
+
+    def scaled(self, factor: float) -> Self:
+        """Return the shuttle with both ends scaled by `factor` (same timing)."""
+        return replace(self, a=self.a.scale(factor), b=self.b.scale(factor))
+
+    def to_dict(self) -> BackAndForthTrajectoryDict:
+        """Serialize for the plan spec."""
+        return {
+            "type": "back_and_forth",
+            "a": list(self.a),
+            "b": list(self.b),
+            "crossing_s": self.crossing_s,
         }

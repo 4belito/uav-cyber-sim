@@ -47,10 +47,11 @@ class SimVehicle(Vehicle):
     - `spoof` — a Remote ID `SpoofProfile` for this vehicle to lie with; `None`
       (the default) broadcasts honestly. Threaded to this vehicle's
       `RIDManager` via `spoof_spec`.
-    - `report_rid_rssi` — when `True`, this vehicle acts as an RSSI observer: its
-      logic process reports the RSSI of every Remote ID beacon it receives to its
-      GCSs (a `DEBUG_VECT` named `RID_RSSI`). Needs an `Oracle(radio=...)` so
-      beacons carry RSSI; read by a GCS with `SimGCS.localize_rid`.
+    - `report_rid_rx` — when `True`, this vehicle acts as a radio observer: its
+      logic process reports the RSSI and Doppler shift of every Remote ID beacon
+      it receives to its GCSs (a `DEBUG_VECT` named `RID_RX`). Needs an
+      `Oracle(radio=...)` so beacons carry them; read by a GCS with
+      a localization controller (`SimGCS.add(RSSILocalization(...))`).
     - `port_offset` — assigned by the Simulator; read via `port_offset_required`.
     """
 
@@ -64,7 +65,7 @@ class SimVehicle(Vehicle):
     port_offset: int | None = None
     mitm: MITMStrategy | None = None
     spoof: SpoofProfile | None = None
-    report_rid_rssi: bool = False
+    report_rid_rx: bool = False
     owner_gcs: SimGCS | None = field(default=None, init=False)
     monitor_gcs: list[SimGCS] = field(default_factory=lambda: [], init=False)
 
@@ -122,7 +123,7 @@ class SimVehicle(Vehicle):
         parm: str | Sequence[str] | None = None,
         avoidance: bool = True,
         spoof: SpoofProfile | None = None,
-        report_rid_rssi: bool = False,
+        report_rid_rx: bool = False,
     ) -> Self:
         """
         Create a SimVehicle from poses given relative to an ENU origin.
@@ -144,7 +145,7 @@ class SimVehicle(Vehicle):
             model=model,
             mitm=mitm,
             spoof=spoof,
-            report_rid_rssi=report_rid_rssi,
+            report_rid_rx=report_rid_rx,
         )
 
     @property

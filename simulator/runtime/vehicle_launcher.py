@@ -45,7 +45,9 @@ def launch_vehicle(
 
     Launch order is MITM -> socat -> ADS-B -> logic -> SITL. The MITM goes first
     so its UDP listeners are bound before Logic and the GCS retarget their
-    senders at it.
+    senders at it. Each process runs in its own process group and is recorded
+    in the process registry, so `Simulator.stop()` can reach it even though it
+    was launched from a GCS process.
     """
     sysid = veh_config["sysid"]
     procs: VehicleProcesses = {}
@@ -61,6 +63,8 @@ def launch_vehicle(
             title=f"MITM: Vehicle {sysid}",
             env_cmd=ENV_CMD_PYT,
             new_process_group=True,
+            role=SimProcess.MITM,
+            sysid=sysid,
         )
         logging.debug(f"MITM proxy for vehicle {sysid} launched (PID {p_mitm.pid})")
         procs[SimProcess.MITM] = p_mitm
@@ -73,6 +77,8 @@ def launch_vehicle(
         suppress_output=SimProcess.ADSB_SOCAT in suppress,
         title=f"ADSB socat: Vehicle {sysid}",
         new_process_group=True,
+        role=SimProcess.ADSB_SOCAT,
+        sysid=sysid,
     )
     logging.debug(f"ADSB socat for vehicle {sysid} launched (PID {p_socat.pid})")
     procs[SimProcess.ADSB_SOCAT] = p_socat
@@ -87,6 +93,8 @@ def launch_vehicle(
         title=f"ADSB injector: Vehicle {sysid}",
         env_cmd=ENV_CMD_PYT,
         new_process_group=True,
+        role=SimProcess.ADSB_INJECTOR,
+        sysid=sysid,
     )
     logging.debug(f"ADSB injector for vehicle {sysid} launched (PID {p_adsb.pid})")
     procs[SimProcess.ADSB_INJECTOR] = p_adsb
@@ -100,6 +108,8 @@ def launch_vehicle(
         title=f"Vehicle logic: Vehicle {sysid}",
         env_cmd=ENV_CMD_PYT,
         new_process_group=True,
+        role=SimProcess.LOGIC,
+        sysid=sysid,
     )
     logging.debug(f"Vehicle logic for vehicle {sysid} launched (PID {p_logic.pid})")
     procs[SimProcess.LOGIC] = p_logic
@@ -116,6 +126,8 @@ def launch_vehicle(
         env_cmd=ENV_CMD_ARP,
         new_process_group=True,
         cwd=str(ardu_log_folder),
+        role=SimProcess.ARDUPILOT,
+        sysid=sysid,
     )
     logging.debug(f"ArduPilot SITL vehicle {sysid} launched (PID {p_ard.pid})")
     procs[SimProcess.ARDUPILOT] = p_ard

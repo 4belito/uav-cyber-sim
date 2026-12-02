@@ -10,11 +10,8 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from simulator.helpers.connections.mavlink.streams import (
-    decode_unknown_message,
-    make_json_safe,
-)
-from simulator.runtime.vehicle.state import VehicleState
+from simulator.helpers.connections.mavlink.streams import decode_unknown_message
+from simulator.runtime.vehicle.state import SIM_EPOCH_NAME, VehicleState
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -92,7 +89,7 @@ class MAVLinkManager(threading.Thread):
                     {
                         "type": "mavlink_in",
                         "msg_type": msg.get_type(),
-                        "data": make_json_safe(msg.to_dict()),
+                        "data": msg.to_dict(),  # made JSON-safe by DataLogger
                         "time_received": time_received,
                     }
                 )
@@ -101,10 +98,13 @@ class MAVLinkManager(threading.Thread):
                 logging.error("Router failed: %s", exc)
 
     def stop(self) -> None:
-        """Signal the thread to stop."""
+        """Signal the thread to stop, and write its buffered records to disk."""
         self._stop_event.set()
         self.join()
         self.conn.close()
+        # The logger may outlive this manager (Logic's RID thread, a notebook
+        # kernel), so flush rather than close: the file is complete right away.
+        self.data_logger.flush()
 
     def _log_sim_epoch(self) -> None:
         """
@@ -119,6 +119,25 @@ class MAVLinkManager(threading.Thread):
             return
         self.data_logger.write({"type": "sim_epoch", "t": epoch})
         self._epoch_logged = True
+
+    def report_sim_epoch(self) -> None:
+        """
+        Tell every GCS this vehicle's launch epoch (`DEBUG_VECT` `SIM_EPOCH`).
+
+        A GCS's own first-heard epoch is late (it starts listening after the
+        logic), so its `sim_elapsed_s` would lag the logic's by seconds and a
+        shared start time would fire late on the GCS side. `time_usec` carries
+        the epoch exactly; the logic loop repeats it (heartbeat rate) so a GCS
+        that starts late still gets it. Not logged per send: the epoch is
+        logged once as `sim_epoch`.
+        """
+        epoch = self.state.sim_epoch_s()
+        if epoch is None or not self.gcs_conns:
+            return
+        msg = self.conn.mav.debug_vect_encode(
+            SIM_EPOCH_NAME.encode(), round(epoch * 1e6), 0.0, 0.0, 0.0
+        )
+        self._forward_to_gcs(msg)
 
     def _forward_to_gcs(self, msg: mavlink.MAVLink_message) -> None:
         """Send `msg` on every GCS link, serialized with other GCS writers."""
@@ -143,7 +162,7 @@ class MAVLinkManager(threading.Thread):
             {
                 "type": "mavlink_to_gcs",
                 "msg_type": msg.get_type(),
-                "data": make_json_safe(msg.to_dict()),
+                "data": msg.to_dict(),  # made JSON-safe by DataLogger
                 "time_sent": time.time(),
             }
         )
@@ -157,7 +176,7 @@ class MAVLinkManager(threading.Thread):
                 {
                     "type": "mavlink_out",
                     "msg_type": msg.get_type(),
-                    "data": make_json_safe(msg.to_dict()),
+                    "data": msg.to_dict(),  # made JSON-safe by DataLogger
                     "time_sent": time.time(),
                 }
             )

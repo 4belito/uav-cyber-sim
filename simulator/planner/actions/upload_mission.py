@@ -10,6 +10,7 @@ format.
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from pymavlink import mavutil
@@ -108,24 +109,32 @@ class ClearMission(Step):
 class SendMissionCount(Step):
     """Step to send MISSION_COUNT and wait for the first MISSION_REQUEST (seq=0)."""
 
+    # Right after boot ArduPilot rejects MISSION_COUNT ("Only 0 items are
+    # supported") until its mission storage is ready, which takes ~1-3 s.
+    RESEND_INTERVAL_S = 0.2
+
     def __init__(self, name: str, item_count: int) -> None:
         super().__init__(name=name)
         self._count = item_count
+        self._last_sent = 0.0
 
     def exec_fn(self) -> None:
         """Send MISSION_COUNT and clear stale request cache."""
         _clear_requests(self.mav_manager.state)
-        self._count_msg = self.conn.mav.mission_count_encode(
+        msg = self.conn.mav.mission_count_encode(
             self.conn.target_system, self.conn.target_component, self._count
         )
-        self.mav_manager.send(self._count_msg)
+        self.mav_manager.send(msg)
+        self._last_sent = time.monotonic()
 
     def check_fn(self) -> bool:
-        """Return True once ArduPilot requests seq=0; retry MISSION_COUNT on timeout."""
-        while not _got_request(state=self.mav_manager.state, seq=0):
+        """Return True once ArduPilot requests seq=0; resend MISSION_COUNT if not."""
+        if _got_request(state=self.mav_manager.state, seq=0):
+            _clear_requests(self.mav_manager.state)
+            return True
+        if time.monotonic() - self._last_sent >= self.RESEND_INTERVAL_S:
             self.exec_fn()
-        _clear_requests(self.mav_manager.state)
-        return True
+        return False
 
 
 class SendMissionItem(Step):

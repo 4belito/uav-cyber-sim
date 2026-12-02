@@ -47,7 +47,6 @@
     "python-envs.defaultEnvManager": "ms-python.python:venv",
     "python-envs.defaultPackageManager": "ms-python.python:pip",
     "python-envs.alwaysUseUv": true,
-    "python-envs.pythonProjects": [],
     "cSpell.words": [
         "adsb",
         "Ardu",

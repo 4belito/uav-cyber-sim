@@ -8,6 +8,7 @@ from .logging.data_logger import DataLogger
 from .logging.log_reader import read_true_track
 from .logging.setup_log import setup_logging
 from .processes import SimProcess, create_process, terminate_process_group
+from .shutdown import ManagedProcess
 
 __all__ = [
     "setup_logging",
@@ -19,6 +20,7 @@ __all__ = [
     "ALL_PROCESSES",
     "SimProcess",
     "terminate_process_group",
+    "ManagedProcess",
     "DataLogger",
     "read_true_track",
 ]

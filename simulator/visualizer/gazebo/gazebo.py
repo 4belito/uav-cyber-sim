@@ -67,16 +67,23 @@ class Gazebo(Visualizer[GazVehicle]):
     """
     Gazebo-specific simulator that launches Vehicles in a Gazebo world.
     It configures vehicle models, world markers, and coordinates with ArduPilot logic.
+
+    `show_localization` enables live estimate overlays during `Simulator.run()`;
+    `show_localization_ranges` additionally draws observer range spheres.
     """
 
     def __init__(
         self,
         gra_origin: GRAPose,
         world_path: str,
-    ):
+        show_localization: bool = True,
+        show_localization_ranges: bool = False,
+    ) -> None:
         super().__init__(gra_origin)
         self.world_path = Path(world_path)
         self.markers: GazMarkers = []
+        self.show_localization = show_localization
+        self.show_localization_ranges = show_localization_ranges
 
     @property
     def name(self) -> str:
@@ -100,8 +107,9 @@ class Gazebo(Visualizer[GazVehicle]):
             suppress_output=True,
             env=self._build_gazebo_env(),
             # Own process group, so a Jupyter-kernel interrupt doesn't kill the
-            # Gazebo window; clean() tears it down explicitly.
+            # Gazebo window; Simulator.stop()/clean() tear it down explicitly.
             new_process_group=True,
+            role="gazebo",
         )
         logging.info(
             "🖥️  Gazebo launched for realistic simulation and 3D visualization."

@@ -197,3 +197,63 @@ messages were flowing from SITL. No "GCS intervention" log line appeared.
 **Fix:** Remove `mission_type` from `mission_item_to_int()` call in `upload_mission.py`. Constructor takes 13 args, not 14.
 
 > **Confidence:** Confirmed from previous session
+
+---
+
+## [FIXED] `MISSION_COUNT` Flood at Mission Upload
+
+**Symptom:** Each vehicle's `data/msgs/veh_N.jsonl` held 5,500–15,000 `MISSION_COUNT` sends and thousands of `STATUSTEXT "Only 0 items are supported"` (with `MISSION_ACK type=4`, NO_SPACE) in a 1–3 s burst right after boot, about 60–75% of the file. Logic's main loop was frozen during the burst.
+
+**Root cause:** For the first ~1–3 s after boot, ArduPilot rejects `MISSION_COUNT` because its mission storage is not ready yet. `SendMissionCount.check_fn` (`simulator/planner/actions/upload_mission.py`) retried with `while not _got_request(...): self.exec_fn()`, a blocking loop with no delay, instead of a polled check.
+
+**Fix:** `check_fn` is now non-blocking. It returns False until `MISSION_REQUEST(seq=0)` arrives and resends `MISSION_COUNT` at most every `RESEND_INTERVAL_S = 0.2` s. A typical upload now sends 3–8 counts.
+
+> **Confidence:** Confirmed; 3-vehicle headless run before/after (5,816 → 3 sends for vehicle 1, all missions loaded and completed).
+
+---
+
+## [FIXED] GCS Never Terminated Its Vehicles' Processes
+
+**Symptom:** After a GCS saw a vehicle finish, that vehicle's SITL, Logic, ADS-B injector, socat (and MITM) kept running until `Simulator.stop()` / `clean()`. This was a main source of leftover headless processes.
+
+**Root cause:** `GCS._remove_vehicle` deleted `self.vehruntimes[sysid]` *before* calling `_terminate_veh_processes(sysid)`, which looks the processes up in `vehruntimes`. It found nothing and silently did nothing.
+
+**Fix:** Terminate first, then delete. `_terminate_veh_processes` now stops the Python processes first, then SITL and socat (`terminate_groups`, SIGTERM then SIGKILL after a grace period).
+
+> **Confidence:** Confirmed; no processes left after a normal 3-vehicle run.
+
+---
+
+## [FIXED] Unowned Vehicle Launched Twice
+
+**Symptom:** A vehicle monitored by GCSs but owned by none (e.g. `4-GCSs.ipynb`) was launched twice: once by the Simulator (`unassigned_procs`) and once by the first monitoring GCS. The two copies competed for the same ports.
+
+**Root cause:** `Simulator._save_gcs_configs` set the per-GCS vehicle flag as `owner=idx == 0` (the first GCS in the vehicle's list), not as "this GCS is the vehicle's owner".
+
+**Fix:** `owner=veh.owner_gcs is gcs`.
+
+> **Confidence:** Confirmed; each vehicle launched exactly once in the 3-vehicle test (one vehicle monitored by two GCSs, owned by neither).
+
+---
+
+## [FIXED] Logic Hung on Shutdown After a Timeout → GCS `.pkl` Lost
+
+**Symptom:** On `sim.run(timeout=...)` expiry, no `trajectories_<gcs>.pkl` was written. The GCS had to be SIGKILLed before its `close()` ran.
+
+**Root cause:** On stop, `RIDManager.stop()` always sent DONE to the Oracle and waited for its ACK. After a timeout the Oracle is already closed, so the ACK never comes. Logic blocked, its GCS waited on it, and both were eventually force-killed.
+
+**Fix:** `RIDManager.stop(report_done=...)`. Logic passes `report_done=mission_over` (True only when the plan reached DONE/FAILED). It is *not* keyed on "a signal was received": on a normal finish the GCS SIGTERMs Logic right after the ACK.
+
+> **Confidence:** Confirmed; 25 s timeout run tears down in ~2 s with both `.pkl` files saved and no SIGKILLs.
+
+---
+
+## [KNOWN] QGroundControl Single-Instance Lock Survives SIGKILL
+
+**Symptom:** QGC sometimes refuses to start on the next run.
+
+**Root cause (likely):** QGC's single-instance guard (Qt shared memory / lock file) is released only on a clean exit. `Simulator.stop()` used to `pkill -9` QGC, so the guard survived.
+
+**Mitigation:** Every launch is now recorded in `logs/processes.jsonl` and `stop()` SIGTERMs registered groups first (`stop_registered`), so QGC can exit cleanly. `clear_stale_run_guard` is kept as a safety net.
+
+> **Confidence:** Not verified with a display; whether QGC releases the lock on SIGTERM is unconfirmed.

@@ -5,27 +5,28 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, cast
 
-from simulator.config import DATA_PATH
+from simulator.control.commander import VehicleCommander
 from simulator.entities.intervention import Intervention, TriggerContext
 from simulator.helpers.ardupilot.firmware import auto_mode
 from simulator.helpers.connections.mavlink.enums import CopterMode, MsgID, PlaneMode
 from simulator.helpers.connections.mavlink.streams import ask_msg
 from simulator.helpers.coordinates import ENU, GRA
-from simulator.helpers.logging.data_logger import DataLogger
 from simulator.planner.actions import make_set_mode
 from simulator.planner.step import State
-from simulator.runtime.vehicle.mav_manager import MAVLinkManager
 
 if TYPE_CHECKING:
     import pymavlink.dialects.v20.ardupilotmega as mavlink
 
     from simulator.config import Firmware
     from simulator.helpers.connections import MAVConnection
+    from simulator.helpers.logging.data_logger import DataLogger
     from simulator.planner.action import Action
     from simulator.planner.step import Step
 
 # Position-report interval (µs): the proximity guard needs a fix before it engages.
 _POSITION_INTERVAL_US = 200_000
+# Default for how often the trigger and the plan's current step are re-checked.
+DEFAULT_TICK_INTERVAL_S = 0.1
 
 
 class InterventionRunner:
@@ -56,28 +57,25 @@ class InterventionRunner:
         gra_origin: GRA,
         data_logger: DataLogger | None = None,
         source: str = "GCS",
+        tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
     ) -> None:
         """
         Bind the intervention's plan to a `MAVLinkManager` on `cmd_conn` and
         start a position stream. `source` tags the log lines ("GCS" / "MITM");
         `data_logger` defaults to the GCS command log, so a MITM run can pass its
-        own and keep the two logs separate.
+        own and keep the two logs separate. `tick_interval_s` is the longest a
+        caller should leave between `tick`s (a `VehicleController` cadence).
         """
         self.sysid = sysid
+        self.tick_interval_s = tick_interval_s
         self.trigger = intervention.trigger
         self.plan = intervention.plan
         self.firmware: Firmware = intervention.firmware
         self.gra_origin = gra_origin
         self._source = source
-        cmd_conn.target_system = sysid
-        cmd_conn.target_component = 1
-        self._mav = MAVLinkManager(
-            conn=cmd_conn,
-            data_logger=data_logger
-            or DataLogger(path=DATA_PATH / "gcs_cmd", sysid=sysid),
-        )
-        self.plan.bind(self.gra_origin, self._mav)
-        self._mav.send(
+        self._cmd = VehicleCommander(sysid, cmd_conn, gra_origin, data_logger)
+        self._cmd.bind(self.plan)
+        self._cmd.send(
             ask_msg(cmd_conn, MsgID.GLOBAL_POSITION_INT, interval=_POSITION_INTERVAL_US)
         )
         self._current_seq: int | None = None
@@ -107,7 +105,7 @@ class InterventionRunner:
         `after` / `dwell` timing reads the vehicle's boot clock via
         `state.sim_time_s()` (see `_holds`), so it counts sim seconds.
         """
-        self._mav.state.update(msg)
+        self._cmd.feed(msg)
         msg_type = msg.get_type()
         if msg_type == "MISSION_CURRENT":
             mission_current = cast("mavlink.MAVLink_mission_current_message", msg)
@@ -161,7 +159,7 @@ class InterventionRunner:
         mode = self._release_mode()
         self._release_mode_name = mode.name
         self._release = make_set_mode(mode)
-        self._release.bind(self.gra_origin, self._mav)
+        self._cmd.bind(self._release)
         set_resume_mode = getattr(self.plan, "set_resume_mode", None)
         if set_resume_mode is not None:
             set_resume_mode(mode)
@@ -187,7 +185,7 @@ class InterventionRunner:
 
     def _holds(self) -> bool:
         """Whether the trigger says the GCS should be in control this tick."""
-        now = self._mav.state.sim_time_s()
+        now = self._cmd.state.sim_time_s()
         if now is None:
             # No vehicle clock yet. Also no position, so only a bare
             # `MissionTrigger(seq=)` could fire — let it, with elapsed 0.
@@ -239,7 +237,7 @@ class InterventionRunner:
 
     def _position(self) -> ENU | None:
         """Latest vehicle position in the run's ENU frame, or None if unknown."""
-        msg = self._mav.state.get("GLOBAL_POSITION_INT")
+        msg = self._cmd.state.get("GLOBAL_POSITION_INT")
         if msg is None:
             return None
         return self.gra_origin.to_rel(GRA.from_global_int(msg.lat, msg.lon, msg.alt))

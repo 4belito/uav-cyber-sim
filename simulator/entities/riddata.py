@@ -9,8 +9,8 @@ if TYPE_CHECKING:
     from simulator.helpers.coordinates import ENU, GRA
 
 
-class RIDDict(TypedDict):
-    """Serializable representation of RIDData for storage and transmission."""
+class RIDBeaconDict(TypedDict):
+    """Serializable representation of the spoofable RID beacon."""
 
     sysid: int
     gra_pos: dict[str, float]
@@ -22,20 +22,19 @@ class RIDDict(TypedDict):
     rel_alt: float
     hdg: float
     last_update: float
+
+
+class RIDReceptionDict(TypedDict):
+    """Serializable representation of a beacon and its receiver measurements."""
+
+    beacon: RIDBeaconDict
     rssi_dbm: float | None
+    doppler_hz: float | None
 
 
 @dataclass
 class RIDData:
-    """
-    Data class for Remote ID information.
-
-    Every field but `rssi_dbm` is the broadcast message itself, i.e. what the
-    sender *claims*. `rssi_dbm` is receiver-side metadata: the signal strength
-    the receiving radio measured. Only the channel (the Oracle, when it has a
-    `RadioModel`) sets it, from the sender's *true* position; it is `None` on the
-    sender's side and whenever no radio model is simulated.
-    """
+    """Remote ID beacon fields as transmitted, including any spoofed claims."""
 
     sysid: int
     gra_pos: GRA  # global position
@@ -47,10 +46,9 @@ class RIDData:
     rel_alt: float  # meters relative to takeoff
     hdg: float  # degrees - like cog but for uav heading
     last_update: float  # sender boot clock (s); also identifies the beacon
-    rssi_dbm: float | None = None  # set by the channel on reception
 
-    def to_dict(self) -> RIDDict:
-        """Convert RIDData into a serializable dictionary."""
+    def to_dict(self) -> RIDBeaconDict:
+        """Serialize only the beacon fields that a sender claims."""
         return {
             "sysid": self.sysid,
             "gra_pos": self.gra_pos._asdict(),
@@ -62,20 +60,30 @@ class RIDData:
             "rel_alt": self.rel_alt,
             "hdg": self.hdg,
             "last_update": self.last_update,
+        }
+
+
+@dataclass
+class RIDReception:
+    """A received beacon plus measurements produced by the simulated radio."""
+
+    beacon: RIDData
+    rssi_dbm: float | None = None
+    doppler_hz: float | None = None
+
+    def to_dict(self) -> RIDReceptionDict:
+        """Serialize the beacon separately from receiver-side measurements."""
+        return {
+            "beacon": self.beacon.to_dict(),
             "rssi_dbm": self.rssi_dbm,
+            "doppler_hz": self.doppler_hz,
         }
 
 
 @dataclass
 class RIDFrame:
-    """
-    What a vehicle's `RIDManager` hands the Oracle: the broadcast plus physics.
+    """Sender-to-Oracle envelope separating a spoofable beacon from ground truth."""
 
-    `rid` is the message as transmitted (possibly spoofed). `true_enu_pos` is
-    where the transmitter physically is. The Oracle models the radio channel, so
-    it needs the true position to compute what receivers measure (`rssi_dbm`).
-    It is stripped before relaying: receivers only ever get `rid`.
-    """
-
-    rid: RIDData
+    beacon: RIDData
     true_enu_pos: ENU
+    true_enu_vel: ENU

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .gazebo.gazebo import Gazebo
+from .gazebo.live_markers import GazLiveMarkers, LocalizationOverlay
 from .gazebo.preview import GazMarker
 from .novisualizer.novisualizer import NoVisualizer
 from .QGroundControl.qgc import QGC, QGCMarker
@@ -14,5 +15,7 @@ __all__ = [
     "Visualizer",
     "NoVisualizer",
     "GazMarker",
+    "GazLiveMarkers",
+    "LocalizationOverlay",
     "QGCMarker",
 ]

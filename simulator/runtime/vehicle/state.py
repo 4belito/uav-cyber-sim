@@ -18,6 +18,10 @@ if TYPE_CHECKING:
 # at SITL `speedup`. Ordered most-frequent-first.
 _SIM_CLOCK_TYPES = ("GLOBAL_POSITION_INT", "ATTITUDE", "SYSTEM_TIME")
 
+# `DEBUG_VECT` name of the launch-epoch report a vehicle's logic sends its GCSs
+# (`MAVLinkManager.report_sim_epoch`); `time_usec` carries the epoch.
+SIM_EPOCH_NAME = "SIM_EPOCH"
+
 
 class VehicleState:
     """Thread-safe cache of the latest MAVLink messages and derived vehicle state."""
@@ -42,11 +46,17 @@ class VehicleState:
         The message is both:
         - cached as the latest telemetry message of its type
         - pushed into the transactional queue for that message type
+
+        A `DEBUG_VECT` `SIM_EPOCH` (sent by the vehicle's logic to its GCSs) sets
+        the launch epoch, overriding the first-heard guess: a GCS starts
+        listening seconds after the logic, so its own first message is late.
         """
         msg_type: str = msg.get_type()
         with self._lock:
             self.messages[msg_type] = msg
-            if self._sim_epoch_s is None and msg_type in _SIM_CLOCK_TYPES:
+            if msg_type == "DEBUG_VECT" and getattr(msg, "name", "") == SIM_EPOCH_NAME:
+                self._sim_epoch_s = float(getattr(msg, "time_usec", 0)) / 1e6
+            elif self._sim_epoch_s is None and msg_type in _SIM_CLOCK_TYPES:
                 boot_ms = getattr(msg, "time_boot_ms", None)
                 if boot_ms is not None:
                     self._sim_epoch_s = float(boot_ms) / 1000.0
@@ -98,7 +108,8 @@ class VehicleState:
         Unlike `sim_time_s`, it starts near 0 when logic first hears the vehicle,
         whichever visualizer drives the clock, so it can express "t seconds after
         launch" (e.g. a common start time shared by several vehicles). `None`
-        until the first timestamped message arrives.
+        until the first timestamped message arrives. On a GCS the epoch comes
+        from the logic's `SIM_EPOCH` report, so both count from the same instant.
         """
         now = self.sim_time_s()
         epoch = self.sim_epoch_s()

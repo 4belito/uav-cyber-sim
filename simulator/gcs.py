@@ -1,4 +1,4 @@
-"""GCS process: monitor vehicles over MAVLink, run interventions, log trajectories."""
+"""GCS process: monitor vehicles over MAVLink, run its controllers, log trajectories."""
 
 from __future__ import annotations
 
@@ -20,28 +20,25 @@ from simulator.config import (
     SimPort,
     VehPort,
 )
-from simulator.entities.intervention import Intervention
-from simulator.entities.radio import RadioModel
+from simulator.control import ControllerSpec, GCSContext, poll_timeout
 from simulator.helpers.connections import create_udp_conn, create_zmq_socket
 from simulator.helpers.connections.mavlink.customenums.customcmd import CustomCmd
-from simulator.helpers.connections.mavlink.streams import make_json_safe
 from simulator.helpers.coordinates import GRA, GRAs
 from simulator.helpers.logging.data_logger import DataLogger
 from simulator.helpers.logging.setup_log import setup_logging
-from simulator.helpers.processes import SimProcess, terminate_process_group
+from simulator.helpers.processes import SimProcess, terminate_groups
+from simulator.helpers.shutdown import ManagedProcess, run_process
 from simulator.params.simulation import HEARTBEAT_FREQUENCY
-from simulator.runtime.gcs_intervention import InterventionRunner
 from simulator.runtime.gcs_runtime import VehicleRuntime
-from simulator.runtime.rid_localizer import MIN_OBSERVERS, RIDLocalizer
-from simulator.runtime.shutdown import SignalShutdown
-from simulator.runtime.vehicle.rssi_reporter import RID_RSSI_NAME
 from simulator.runtime.vehicle_launcher import launch_vehicle
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from subprocess import Popen
 
     from simulator.configs import GCSVehicleConfig
-    from simulator.entities.radio import RadioModelDict
+    from simulator.helpers.connections import MAVConnection
+
 
 heartbeat_event = mavutil.periodic_event(HEARTBEAT_FREQUENCY)
 
@@ -56,12 +53,13 @@ def main():
         verbose=verbose,
         console_output=True,
     )
-    gcs = GCS(**gcs_config)
-    gcs.install_signal_handlers()
-    gcs.run()
+    # Rebuild the controller specs here, where the JSON is read: GCS takes objects.
+    specs = [ControllerSpec.build(d) for d in gcs_config.pop("controllers", [])]
+    gcs = GCS(**gcs_config, controllers=specs)
+    run_process(gcs)
 
 
-class GCS(SignalShutdown):
+class GCS(ManagedProcess):
     """Ground Control Station for monitoring vehicles and logging trajectories."""
 
     def __init__(
@@ -73,8 +71,7 @@ class GCS(SignalShutdown):
         suppress: list[SimProcess],
         gra_origin: dict[str, float],
         record_positions: bool = True,
-        localize_rid: RadioModelDict | None = None,
-        localize_min_observers: int = MIN_OBSERVERS,
+        controllers: Sequence[ControllerSpec] = (),
     ) -> None:
         super().__init__()
         self.name = name
@@ -101,28 +98,20 @@ class GCS(SignalShutdown):
             identity=f"gcs-{self.name}".encode(),
         )
 
-        self.interventions: dict[int, Intervention | None] = {
-            vehconfig["sysid"]: (
-                Intervention.from_dict(iv)
-                if (iv := vehconfig.get("intervention")) is not None
-                else None
-            )
-            for vehconfig in vehicles
-        }
-
         # Trajectory logging
         self.record_positions = record_positions
         self.paths: dict[int, GRAs] = {sysid: [] for sysid in self.sysids}
 
-        # Remote ID transmitter localization from observers' RSSI reports.
-        self.rid_localizer: RIDLocalizer | None = None
-        if localize_rid is not None:
-            self.rid_localizer = RIDLocalizer(
-                RadioModel.from_dict(localize_rid),
-                min_observers=localize_min_observers,
-                log_path=DATA_PATH / f"rid_estimates_{self.name}.jsonl",
-            )
-            logging.info(f"🛰️ GCS {self.name}: Remote ID localizer enabled")
+        # Controllers (interventions, localization, observer game, ...), built in
+        # the order they were added to the SimGCS: a later one may use an earlier.
+        cmd_conns: dict[int, MAVConnection] = {
+            sysid: vehrun.cmd_conn
+            for sysid, vehrun in self.vehruntimes.items()
+            if vehrun.cmd_conn is not None
+        }
+        self.control = GCSContext(self.name, self.gra_origin, self.sysids[:], cmd_conns)
+        for spec in controllers:
+            self.control.add(spec)
         logging.info(f" GCS {self.name} started with {self.n_vehicles} Vehicles")
 
     def run(self) -> None:
@@ -131,7 +120,7 @@ class GCS(SignalShutdown):
 
         On a normal finish every monitored vehicle has reported done, so the GCS
         reports DONE to the Oracle and waits for its ACK. On shutdown (a timeout
-        delivers SIGTERM — see `SignalShutdown`) the monitor loops break early
+        delivers SIGTERM — see `ManagedProcess`) the monitor loops break early
         and the handshake is skipped, since the Oracle is already winding down
         and no ACK would come. Either way `close` runs last, flushing the
         recorded trajectories.
@@ -166,6 +155,7 @@ class GCS(SignalShutdown):
                 logging.info("DONE message sent to Oracle")
                 self._wait_until_ack()
         finally:
+            # Flush even when `run` is called directly rather than via `run_process`.
             self.run_close_once()
 
     def close(self) -> None:
@@ -176,6 +166,8 @@ class GCS(SignalShutdown):
         timed-out hijack that never reported `LOGIC_DONE` still leaves a
         `trajectories_<name>.pkl` to plot.
         """
+        for controller in self.control.controllers:
+            controller.stop()
         if self.record_positions:
             trajectory_file = DATA_PATH / f"trajectories_{self.name}.pkl"
             with open(trajectory_file, "wb") as file:
@@ -228,7 +220,7 @@ class GCS(SignalShutdown):
         )
         # A monitor-only GCS gets no command channel at all: telemetry and
         # commands are separate connections, and only the owner may command
-        # the vehicle (see SimGCS.intervene), so a monitor has no use for one.
+        # the vehicle (see GCSIntervention.check), so a monitor has no use for one.
         cmd_conn = None
         if veh_config["owner"]:
             # With a MITM interposed, send commands to its listener, not straight
@@ -250,22 +242,12 @@ class GCS(SignalShutdown):
         """Monitor a vehicle's mission; return True iff it completed successfully."""
         role = "👑 Owning" if self.owns[sysid] else "👀 Monitoring"
         logging.info(f"{role} Vehicle {sysid}")
-        intervention = self.interventions[sysid]
-        cmd_conn = self.vehruntimes[sysid].cmd_conn
-        runner = None
-        if intervention is not None:
-            # SimGCS.intervene() only lets the owner set an intervention, and
-            # only the owner gets a command channel — so this can't be None
-            # here unless that invariant broke somewhere upstream.
-            assert cmd_conn is not None, (
-                f"Vehicle {sysid}: intervention configured but no command "
-                "channel; only the owner GCS should ever have both."
-            )
-            runner = InterventionRunner(sysid, intervention, cmd_conn, self.gra_origin)
+        controllers = self.control.watching(sysid)
         conn = self.conns[sysid]
-        # Short timeout keeps the intervention plan ticking when telemetry is quiet.
-        timeout = 0.1 if runner is not None else 1.0
-        telem_logger = DataLogger(path=DATA_PATH / "gcs_msgs", sysid=sysid)
+        # Block on telemetry no longer than the most demanding controller allows.
+        timeout = poll_timeout(controllers)
+        # Per-GCS folder: several GCSs may monitor the same vehicle.
+        telem_logger = DataLogger(path=DATA_PATH / "gcs_msgs" / self.name, sysid=sysid)
         success = True
         try:
             while not self.stopping:
@@ -277,14 +259,12 @@ class GCS(SignalShutdown):
                         {
                             "type": "mavlink_in",
                             "msg_type": msg_type,
-                            "data": make_json_safe(msg.to_dict()),
+                            "data": msg.to_dict(),
                             "time_received": time.time(),
                         }
                     )
-                    if runner is not None:
-                        runner.feed(msg)
-                    if self.rid_localizer is not None:
-                        self._feed_localizer(self.rid_localizer, sysid, msg)
+                    for controller in controllers:
+                        controller.feed(sysid, msg)
 
                     if self.record_positions and msg_type == "GLOBAL_POSITION_INT":
                         pos = cast("mavlink.MAVLink_global_position_int_message", msg)
@@ -312,50 +292,24 @@ class GCS(SignalShutdown):
                                 )
                             break
 
-                if runner is not None:
-                    runner.tick()
+                for controller in controllers:
+                    controller.tick(sysid)
         finally:
+            telem_logger.close()
             self._remove_vehicle(sysid)
             logging.debug(f"Monitor thread finished for Vehicle {sysid}")
         return success
-
-    def _feed_localizer(
-        self, localizer: RIDLocalizer, sysid: int, msg: mavlink.MAVLink_message
-    ) -> None:
-        """
-        Route an observer's position and RSSI reports into the localizer.
-
-        Dispatch on `get_type()`, not `isinstance`: connections decode with the
-        dialect module `mavutil` loaded (v1.0 unless `MAVLINK20` is set), whose
-        classes are distinct from the v2.0 ones imported here for typing, so an
-        `isinstance` check would silently never match. `cast` only informs the
-        type checker.
-        """
-        msg_type = msg.get_type()
-        if msg_type == "GLOBAL_POSITION_INT":
-            pos = cast("mavlink.MAVLink_global_position_int_message", msg)
-            if not (pos.lat == 0 and pos.lon == 0):  # no EKF fix yet
-                gra = GRA.from_global_int(pos.lat, pos.lon, pos.alt)
-                localizer.update_observer(sysid, self.gra_origin.to_rel(gra))
-        elif msg_type == "DEBUG_VECT":
-            vect = cast("mavlink.MAVLink_debug_vect_message", msg)
-            if vect.name == RID_RSSI_NAME:
-                localizer.add_rssi(
-                    observer_sysid=sysid,
-                    tx_sysid=round(vect.y),
-                    beacon_usec=vect.time_usec,
-                    rssi_dbm=vect.x,
-                )
 
     def _remove_vehicle(self, sysid: int):
         """Remove vehicles from the environment."""
         role = "owner" if self.owns[sysid] else "monitor"
         self.conns[sysid].close()
+        # Before dropping the runtime: it holds the processes to terminate.
+        self._terminate_veh_processes(sysid)
         del self.conns[sysid]
         del self.vehruntimes[sysid]
         del self.owns[sysid]
         del self.sysids[self.sysids.index(sysid)]
-        self._terminate_veh_processes(sysid)
         self.n_vehicles -= 1
         logging.info(f"Vehicle {sysid} ({role}) removed from GCS {self.name}")
 
@@ -365,8 +319,15 @@ class GCS(SignalShutdown):
             logging.debug(f"No runtime found for Vehicle {sysid}")
             return
 
-        for name, proc in runtime.processes.items():
-            terminate_process_group(proc, f"{name} for Vehicle {sysid}")
+        # Python processes first (they flush in parallel), then SITL and the
+        # ADS-B cable they read from; each call returns as soon as all are gone.
+        procs = runtime.processes
+        backends = {SimProcess.ARDUPILOT, SimProcess.ADSB_SOCAT}
+        terminate_groups(p.pid for role, p in procs.items() if role not in backends)
+        terminate_groups(p.pid for role, p in procs.items() if role in backends)
+        for proc in procs.values():
+            proc.poll()  # reap our direct children
+        logging.debug(f"Processes of Vehicle {sysid} terminated")
 
 
 def parse_arguments() -> tuple[str, int]:

@@ -39,6 +39,7 @@ from simulator.helpers.connections import MAVConnection, create_udp_conn
 from simulator.helpers.coordinates import GRA
 from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.math import connection_id
+from simulator.helpers.shutdown import ManagedProcess, run_process
 from simulator.runtime.mitm.strategies import MITMContext, MITMSpec, MITMStrategy
 
 MAVMsg: TypeAlias = mavlink.MAVLink_message
@@ -115,7 +116,7 @@ class _Relay(threading.Thread):
         self._stop_event.set()
 
 
-class MITMProxy:
+class MITMProxy(ManagedProcess):
     """Bidirectional MAVLink proxy for one vehicle's GCS<->Logic links."""
 
     def __init__(
@@ -127,6 +128,7 @@ class MITMProxy:
         gra_origin: GRA = GRA(0.0, 0.0, 0.0),
         gcs_names: Sequence[str] = (),
     ) -> None:
+        super().__init__()
         self.sysid = sysid
         self.strategy = strategy
         veh_sysid = connection_id(sysid)
@@ -214,8 +216,8 @@ class MITMProxy:
             _Relay("cmd-reply", self.logic_cmd, [self.gcs_cmd], src_sysid=255),
         ]
 
-    def run_forever(self) -> None:
-        """Start all relays and block until interrupted/terminated."""
+    def run(self) -> None:
+        """Start all relays and block until asked to stop."""
         for relay in self.relays:
             relay.start()
         logging.info(
@@ -223,12 +225,11 @@ class MITMProxy:
             self.sysid,
             type(self.strategy).__name__,
         )
-        try:
-            threading.Event().wait()  # block forever; killed via SIGTERM
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self.stop()
+        self.wait_stop()  # until SIGTERM/SIGINT/SIGHUP or the owner exits
+
+    def close(self) -> None:
+        """`ManagedProcess` hook: stop the relays and the strategy."""
+        self.stop()
 
     def stop(self) -> None:
         """Stop all relays and close connections."""
@@ -315,7 +316,7 @@ def main() -> None:
         gra_origin=gra_origin,
         gcs_names=gcs_names,
     )
-    proxy.run_forever()
+    run_process(proxy)
 
 
 if __name__ == "__main__":

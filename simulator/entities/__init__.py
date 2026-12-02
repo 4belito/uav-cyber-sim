@@ -10,7 +10,7 @@ from .intervention import (
     TriggerContext,
 )
 from .radio import RadioModel
-from .riddata import RIDData, RIDFrame
+from .riddata import RIDData, RIDFrame, RIDReception
 from .simgcs import SimGCS
 from .simvehicle import SimVehicle
 from .spoof_profile import SpoofProfile
@@ -24,6 +24,7 @@ __all__ = [
     "VehT",
     "RIDData",
     "RIDFrame",
+    "RIDReception",
     "RadioModel",
     "Intervention",
     "Trigger",
