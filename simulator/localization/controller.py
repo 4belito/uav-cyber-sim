@@ -9,12 +9,14 @@ from simulator.control.base import Controller
 from simulator.helpers.coordinates import ENU, GRA
 from simulator.localization.estimate import estimates_path
 from simulator.localization.localizer import RIDLocalizer
-from simulator.runtime.vehicle.rx_reporter import RID_RX_NAME
 
 if TYPE_CHECKING:
     import pymavlink.dialects.v20.ardupilotmega as mavlink
 
     from simulator.control.base import GCSContext
+    from simulator.helpers.connections.mavlink.customtypes.rid_reception import (
+        MAVLink_rid_reception_message,
+    )
     from simulator.localization.estimate import BeaconEstimator
 
 
@@ -24,7 +26,7 @@ class LocalizationController(Controller):
 
     Watches all of the GCS's vehicles: any of them may be an observer
     (`SimVehicle.report_rid_rx`). Each one's `GLOBAL_POSITION_INT` updates its
-    observer state and each `DEBUG_VECT RID_RX` adds a reception; estimates go
+    observer state and each `RID_RECEPTION` adds a reception; estimates go
     to `data/rid_estimates_<gcs>.jsonl`. Needs no ticks.
     """
 
@@ -47,11 +49,7 @@ class LocalizationController(Controller):
         """
         Route an observer's state and reception reports into the localizer.
 
-        Dispatch on `get_type()`, not `isinstance`: connections decode with the
-        dialect module `mavutil` loaded (v1.0 unless `MAVLINK20` is set), whose
-        classes are distinct from the v2.0 ones imported here for typing, so an
-        `isinstance` check would silently never match. `cast` only informs the
-        type checker.
+        Dispatch on message name; `cast` only informs the type checker.
         """
         msg_type = msg.get_type()
         if msg_type == "GLOBAL_POSITION_INT":
@@ -60,13 +58,12 @@ class LocalizationController(Controller):
                 gra = GRA.from_global_int(pos.lat, pos.lon, pos.alt)
                 vel = ENU.from_ned(pos.vx / 100, pos.vy / 100, pos.vz / 100)
                 self.localizer.update_observer(sysid, self.gra_origin.to_rel(gra), vel)
-        elif msg_type == "DEBUG_VECT":
-            vect = cast("mavlink.MAVLink_debug_vect_message", msg)
-            if vect.name == RID_RX_NAME:
-                self.localizer.add_reception(
-                    observer_sysid=sysid,
-                    tx_sysid=round(vect.y),
-                    beacon_usec=vect.time_usec,
-                    rssi_dbm=vect.x,
-                    doppler_hz=vect.z,
-                )
+        elif msg_type == "RID_RECEPTION":
+            reception = cast("MAVLink_rid_reception_message", msg)
+            self.localizer.add_reception(
+                observer_sysid=sysid,
+                tx_sysid=reception.transmitter_sysid,
+                beacon_usec=reception.beacon_time_usec,
+                rssi_dbm=reception.rssi_dbm,
+                doppler_hz=reception.doppler_hz,
+            )

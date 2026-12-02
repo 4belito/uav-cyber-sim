@@ -7,7 +7,8 @@ scenarios with real SITL copters:
 - `17-rid_spoofer_localization.ipynb`: RSSI, `configs/rssi_localization_4obs.yaml`;
 - `17-rid_spoofer_localization_city.ipynb`: the same RSSI method in the city
   world, with the live Gazebo localization overlay;
-- `18-rid_spoofer_doppler_game.ipynb`: Doppler, the 4-case closed-loop game
+- `18-rid_spoofer_doppler_game_4_cases.ipynb`: headless Doppler runs for all four cases;
+- `18-rid_spoofer_doppler_game_dev.ipynb`: a faster, single-case loop for developing the game and UKF, with selectable visualization.
   (`scripts/differential_game/run_closed_loop_ukf_suite.py`); see "Doppler game"
   below. `rid_localization/` is a git subtree of the separate
 `Abenezergirma/remote_id_localization` repo. It is kept independent, with its
@@ -20,9 +21,10 @@ ported into `simulator/`.
 spoofer Logic --RIDFrame(beacon=possibly fake, true_enu_pos, true_enu_vel)--> Oracle
   Oracle (channel): keeps true state private; builds per-observer
                     RIDReception(beacon, rssi_dbm, doppler_hz)
-observer Logic (report_rid_rx=True): RIDManager on_reception -> report_rid_rx
-  -> DEBUG_VECT name="RID_RX", time_usec=beacon send time,
-     x=rssi, y=tx sysid, z=doppler
+observer Logic (report_rid_rx=True): RIDManager on_reception
+  -> RID_RECEPTION (MAVLink 2, message ID 42010):
+     beacon_time_usec, transmitter_sysid, rssi_dbm, doppler_hz
+     observer sysid is the MAVLink source system ID
 GCS (SimGCS.add(RSSILocalization|DopplerLocalization)): LocalizationController -> RIDLocalizer(estimator)
   groups reports by (tx sysid, beacon time); once estimator.min_observers have
   one beacon, the estimator solves it:
@@ -47,11 +49,12 @@ Oracle's ground truth through a reception.
 | Uplink frame | `simulator/entities/riddata.py` | `RIDFrame(beacon, true_enu_pos, true_enu_vel)` is sent Logic → Oracle only; truth is not relayed. |
 | Reception | `simulator/entities/riddata.py` | `RIDReception(beacon, rssi_dbm, doppler_hz)` keeps receiver-side measurements separate from the beacon. |
 | Channel | `simulator/oracle.py` | `Oracle(radio=..., seed=...)`; `_received_copy` adds the RSSI and Doppler each receiver measures. |
-| Observer reporting | `simulator/runtime/vehicle/rx_reporter.py` | `report_rid_rx`, passed by `logic.py` as `RIDManager(on_reception=...)`, runs on the RID receive thread, reports the measurements from each `RIDReception` via `MAVLinkManager.send_to_gcs` (locked against the telemetry forwarder). |
+| MAVLink report | `simulator/helpers/connections/mavlink/customtypes/rid_reception.xml`, `rid_reception.py` | Defines and registers `RID_RECEPTION` (private message ID 42010); project connections use MAVLink 2 so the extended message ID can be decoded. |
+| Observer reporting | `simulator/runtime/vehicle/mav_manager.py` | `MAVLinkManager.report_rid_rx`, passed by `VehicleRuntime` as `RIDManager(on_reception=...)`, runs on the RID receive thread and forwards each `RIDReception` to GCS telemetry links. |
 | Config | `simulator/localization/config.py` | `RSSILocalization(radio, min_observers, range_std_m)` / `DopplerLocalization(radio, ukf, start_on_demand)` — GCS controller specs (`simulator.control.ControllerSpec`, added with `SimGCS.add`, at most one per GCS); each holds only its method's options and builds its estimator (`make_estimator`). |
 | Localizer | `simulator/localization/localizer.py`, `estimate.py`, `rssi.py`, `metrics.py` | `RIDLocalizer(estimator)` (grouping, expiry, JSONL); `Reception`, `BeaconEstimator` protocol, `RIDEstimate` (scalar `std_m` and optional position covariance; `read_rid_estimates`); `RSSIMultilateration` (+ `multilaterate`, port of `RangeMultilateration`); `localization_metrics`. All re-exported from `simulator.localization`. |
 | Doppler UKF | `simulator/localization/doppler.py` | `DopplerUKF` (a `BeaconEstimator`, one filter per transmitter; `latest()`, `start()`), `UKFSettings`. Port of `differential_game/ukf_doppler.py` (matches to ~1e-9). |
-| GCS hook | `simulator/localization/controller.py` | `LocalizationController.feed`: routes `GLOBAL_POSITION_INT` + `DEBUG_VECT RID_RX` from every monitored vehicle. |
+| GCS hook | `simulator/localization/controller.py` | `LocalizationController.feed`: routes `GLOBAL_POSITION_INT` + `RID_RECEPTION` from every monitored vehicle. |
 | Flight paths | `simulator/planner/trajectories.py`, `planner/plans/trajectory.py` | `CircularTrajectory` / `LinearTrajectory` (same parameters as the YAML `trajectory` blocks). `TrajectoryPlan`: `Plan.start_at` (fly to the start point and hold until `start_time_s`), then `make_follow_trajectory`. `Plan.start_at` is the shared building block; `GuidedWaypointPlan(start_time_s=...)` uses it too. |
 | Path following | `simulator/planner/actions/navigation.py` | `FollowTrajectory`: sends `p(t)` plus a velocity feed-forward. It subclasses `PeriodicTargetStep`, the shared loop that re-sends a moving target; `PursueStep` (pursuit plan) uses the same base. |
 | Timed truth | `simulator/helpers/logging/log_reader.py` | `read_true_track_timed`: true track plus boot time, on the same clock as `RIDEstimate.t`. |

@@ -3,17 +3,29 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Literal, cast
 
 from pymavlink import mavutil
 
+from simulator.helpers.connections.mavlink.customtypes.rid_reception import (
+    RID_RECEPTION_ID,
+    MAVLink_rid_reception_message,
+)
 from simulator.helpers.connections.mavlink.enums import Autopilot, Type
 
 if TYPE_CHECKING:
     from simulator.helpers.connections.mavlink.customtypes.mavconn import MAVConnection
 
+# The project-defined RID_RECEPTION message uses a MAVLink 2 message ID.
+os.environ["MAVLINK20"] = "1"
 mavutil.set_dialect("ardupilotmega")  # type: ignore[attr-defined]
+if (
+    mavutil.mavlink.mavlink_map.get(RID_RECEPTION_ID)
+    is not MAVLink_rid_reception_message
+):
+    raise RuntimeError("RID_RECEPTION was not registered in the active MAVLink dialect")
 
 
 def connect(

@@ -2,7 +2,7 @@
 Remote ID transmitter localization from observer reception reports.
 
 Observers (`SimVehicle.report_rid_rx`) report the RSSI and Doppler shift of
-every beacon they hear (`simulator.runtime.vehicle.rx_reporter`). A GCS with
+every beacon they hear (`RID_RECEPTION`). A GCS with
 a localization controller below (`SimGCS.add`) turns them into position estimates,
 logged to `data/rid_estimates_<gcs>.jsonl`.
 

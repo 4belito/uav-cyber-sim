@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<mavlink>
+  <version>3</version>
+  <dialect>0</dialect>
+  <messages>
+    <message id="42010" name="RID_RECEPTION">
+      <description>Remote ID beacon reception measured by an observer vehicle.</description>
+      <field type="uint64_t" name="beacon_time_usec" units="us">Beacon transmit time in microseconds on the transmitter boot clock.</field>
+      <field type="uint8_t" name="transmitter_sysid">MAVLink system ID of the beacon transmitter.</field>
+      <field type="float" name="rssi_dbm" units="dBm">Received signal strength at the observer.</field>
+      <field type="float" name="doppler_hz" units="Hz">Measured Doppler shift at the observer.</field>
+    </message>
+  </messages>
+</mavlink>

@@ -18,7 +18,7 @@ class LogicConfig(TypedDict):
     - `spoof` — a serialized `SpoofProfile` for a spoofing vehicle; absent/None
       for an honest one (see `simulator.entities.spoof_profile`).
     - `report_rid_rx` — forward the RSSI and Doppler shift of every received
-      Remote ID beacon to the GCSs as `DEBUG_VECT` `RID_RX` (see
+      Remote ID beacon to the GCSs as `RID_RECEPTION` (see
       `SimVehicle.report_rid_rx`).
     """
 

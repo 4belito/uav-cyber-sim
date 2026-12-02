@@ -49,7 +49,7 @@ class SimVehicle(Vehicle):
       `RIDManager` via `spoof_spec`.
     - `report_rid_rx` — when `True`, this vehicle acts as a radio observer: its
       logic process reports the RSSI and Doppler shift of every Remote ID beacon
-      it receives to its GCSs (a `DEBUG_VECT` named `RID_RX`). Needs an
+      it receives to its GCSs as `RID_RECEPTION`. Needs an
       `Oracle(radio=...)` so beacons carry them; read by a GCS with
       a localization controller (`SimGCS.add(RSSILocalization(...))`).
     - `port_offset` — assigned by the Simulator; read via `port_offset_required`.

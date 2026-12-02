@@ -6,19 +6,17 @@ import argparse
 import json
 import logging
 import time
-from functools import partial
 from typing import TYPE_CHECKING
 
 from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
 
-from simulator.config import DATA_PATH, LOGS_PATH, VehPort
+from simulator.config import LOGS_PATH, VehPort
 from simulator.entities.spoof_profile import SpoofProfile
 from simulator.helpers.connections import (
     MAVConnection,
     create_tcp_conn,
     create_udp_conn,
-    send_heartbeat,
 )
 from simulator.helpers.connections.mavlink.customenums.customcmd import CustomCmd
 from simulator.helpers.connections.mavlink.enums import DataStream, MsgID
@@ -27,22 +25,17 @@ from simulator.helpers.connections.mavlink.streams import (
     request_sensor_streams,
 )
 from simulator.helpers.coordinates import ENU, GRA
-from simulator.helpers.logging.data_logger import DataLogger
 from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.math import connection_id
 from simulator.helpers.shutdown import ManagedProcess, run_process
 from simulator.params.simulation import DATA_STREAM_FREQUENCY, HEARTBEAT_FREQUENCY
 from simulator.planner import Action, Plan, PlanSpec, State, Step
-from simulator.runtime.vehicle.gcs_cmd_forwarder import GCSCommandForwarder
-from simulator.runtime.vehicle.mav_manager import MAVLinkManager
-from simulator.runtime.vehicle.rid_manager import RIDManager
-from simulator.runtime.vehicle.rx_reporter import report_rid_rx
+from simulator.runtime.vehicle import VehicleRuntime
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from simulator.configs import LogicConfig
-    from simulator.entities.riddata import RIDData
     from simulator.runtime.vehicle.state import VehicleStateP
 
 DATA_STREAM_IDS = [
@@ -52,7 +45,6 @@ DATA_STREAM_IDS = [
     DataStream.EXTRA1,  # Required to receive some ArduPilot custom telemetry
     DataStream.EXTRA2,
 ]
-# TODO: Refactor this module
 heartbeat_event = mavutil.periodic_event(HEARTBEAT_FREQUENCY)
 
 
@@ -85,22 +77,14 @@ class Logic(ManagedProcess):
         # Mission state
         self.gra_origin: GRA | None = None
         self.plan: Plan | None = None
-        self.rid: RIDData | None = None
 
         # Connections and runtime components
-        self.conn: MAVConnection | None = None
-        self.vehicle_state: VehicleStateP | None = None
         self._ap_conn: MAVConnection | None = None
         self._cs_conns: list[MAVConnection] = []
         self._gcs_cmd_conn: MAVConnection | None = None
-        self._data_logger: DataLogger | None = None
-        self._mav_mng: MAVLinkManager | None = None
-        self._rid_mng: RIDManager | None = None
-        self._gcs_cmd_fwd: GCSCommandForwarder | None = None
+        self._runtime: VehicleRuntime | None = None
 
         # Lifecycle bookkeeping
-        self._mav_mng_started = False
-        self._gcs_cmd_fwd_started = False
         self._mission_over = False
 
     def run(self) -> None:
@@ -118,7 +102,7 @@ class Logic(ManagedProcess):
         self._rid_event = mavutil.periodic_event(self._rid_frequency)
 
         self._open_connections()
-        self._create_managers(gra_origin)
+        self._create_runtime(gra_origin)
         self._start_services()
         self._build_plan(
             gra_origin=gra_origin,
@@ -175,50 +159,34 @@ class Logic(ManagedProcess):
         )
         logging.debug(f"Vehicle {self.sysid}: GCS command channel open")
 
-    def _create_managers(self, gra_origin: GRA) -> None:
-        """Create logging, MAVLink, and Remote ID managers for the open links."""
+    def _create_runtime(self, gra_origin: GRA) -> None:
+        """Compose the communication runtime for the open links."""
         config = self.config
-        ap_conn = self._ap_conn
-        if ap_conn is None:
+        autopilot_conn = self._ap_conn
+        gcs_command_conn = self._gcs_cmd_conn
+        if autopilot_conn is None or gcs_command_conn is None:
             raise RuntimeError("Vehicle MAVLink connection was not opened")
 
-        data_logger = DataLogger(path=DATA_PATH / "msgs", sysid=self.sysid)
-        self._data_logger = data_logger
-        mav_mng = MAVLinkManager(
-            conn=ap_conn,
-            data_logger=data_logger,
-            gcs_conns=self._cs_conns,
-        )
-        self._mav_mng = mav_mng
-        self.conn = ap_conn
-        self.vehicle_state = mav_mng.state
         report_rx = config.get("report_rid_rx", False)
         spoof_spec = config.get("spoof")
         spoof = SpoofProfile.from_dict(spoof_spec) if spoof_spec else None
-        self._rid_mng = RIDManager(
-            self.sysid,
-            self._veh_port_offset,
-            self._oracle_port_offset,
-            gra_origin,
-            data_logger=data_logger,
+        self._runtime = VehicleRuntime(
+            sysid=self.sysid,
+            vehicle_port_offset=self._veh_port_offset,
+            oracle_port_offset=self._oracle_port_offset,
+            gra_origin=gra_origin,
+            autopilot_conn=autopilot_conn,
+            gcs_telemetry_conns=self._cs_conns,
+            gcs_command_conn=gcs_command_conn,
             spoof=spoof,
-            on_reception=(
-                partial(report_rid_rx, mav_manager=mav_mng) if report_rx else None
-            ),
+            report_rid_rx_enabled=report_rx,
         )
 
     def _start_services(self) -> None:
         """Request MAVLink streams and start background communication workers."""
         ap_conn = self._ap_conn
-        mav_mng = self._mav_mng
-        rid_mng = self._rid_mng
-        gcs_cmd_conn = self._gcs_cmd_conn
-        if (
-            ap_conn is None
-            or mav_mng is None
-            or rid_mng is None
-            or gcs_cmd_conn is None
-        ):
+        runtime = self._runtime
+        if ap_conn is None or runtime is None:
             raise RuntimeError("Logic communication runtime was not fully created")
 
         config = self.config
@@ -226,34 +194,25 @@ class Logic(ManagedProcess):
         ap_conn.wait_heartbeat()
         logging.debug("MAVLink connection established")
         msg = ask_msg(ap_conn, MsgID.GLOBAL_POSITION_INT, interval=rid_interval)
-        mav_mng.send(msg)
+        runtime.mavlink.send(msg)
         stream_msgs = request_sensor_streams(
             ap_conn,
             stream_ids=DATA_STREAM_IDS,
             rate_hz=DATA_STREAM_FREQUENCY,
         )
         for msg in stream_msgs.values():
-            mav_mng.send(msg)
+            runtime.mavlink.send(msg)
 
-        mav_mng.start()
-        self._mav_mng_started = True
-        logging.debug(f"Vehicle {self.sysid}: MAVLink router started")
-        self._gcs_cmd_fwd = GCSCommandForwarder(
-            src_conn=gcs_cmd_conn,
-            dst_conn=ap_conn,
-        )
-        self._gcs_cmd_fwd.start()
-        self._gcs_cmd_fwd_started = True
-        logging.debug(f"Vehicle {self.sysid}: GCS command forwarder started")
+        runtime.start()
+        logging.debug(f"Vehicle {self.sysid}: communication runtime started")
 
-        hb = wait_for_vehicle_link(mav_mng.state, timeout=10.0)
+        hb = wait_for_vehicle_link(runtime.mavlink.state, timeout=10.0)
         logging.debug(
             "Vehicle %s: first heartbeat received from system=%s component=%s",
             self.sysid,
             hb.get_srcSystem(),
             hb.get_srcComponent(),
         )
-        rid_mng.start()
         if config.get("report_rid_rx", False):
             logging.info(
                 f"📡 Vehicle {self.sysid}: reporting Remote ID receptions to its GCSs"
@@ -266,51 +225,31 @@ class Logic(ManagedProcess):
         plan_spec: PlanSpec,
     ) -> None:
         """Build and bind the mission plan to its runtime managers."""
-        mav_mng = self._mav_mng
-        rid_mng = self._rid_mng
-        if mav_mng is None or rid_mng is None:
+        runtime = self._runtime
+        if runtime is None:
             raise RuntimeError("Logic communication runtime was not fully created")
 
         plan = Plan.build(plan_spec)
         bind_rid_getter = getattr(plan, "bind_rid_getter", None)
         if bind_rid_getter is not None:
-            bind_rid_getter(rid_mng.get_latest)
-        plan.bind(gra_origin, mav_mng, home_heading)
+            bind_rid_getter(runtime.remote_id.get_latest)
+        plan.bind(gra_origin, runtime.mavlink, home_heading)
         self.plan = plan
         logging.info(f"{self.name}: launching")
 
     def _run_loop(self) -> None:
         """Process telemetry and advance the mission until completion or shutdown."""
-        ap_conn = self._ap_conn
-        mav_mng = self._mav_mng
-        rid_mng = self._rid_mng
+        runtime = self._runtime
         plan = self.plan
-        if ap_conn is None or mav_mng is None or rid_mng is None or plan is None:
+        if runtime is None or plan is None:
             raise RuntimeError("Logic mission runtime was not fully initialized")
 
         while not self.stopping:
-            if heartbeat_event.trigger():
-                send_heartbeat(ap_conn)
-                for cs_conn in self._cs_conns:
-                    send_heartbeat(cs_conn)
-                mav_mng.report_sim_epoch()
-            if self._rid_event.trigger():
-                pos = mav_mng.state.get("GLOBAL_POSITION_INT")
-                if pos:
-                    rid_mng.update(pos.to_dict())
-                if rid_mng.pending:
-                    try:
-                        self.rid = rid_mng.data
-                        rid_mng.publish()
-                    except Exception as e:
-                        logging.error(f"Error sending RID data: {e}")
+            runtime.tick(heartbeat_event, self._rid_event)
             if plan.state in (State.DONE, State.FAILED):
                 self._mission_over = True
-                data_logger = self._data_logger
-                if data_logger is None:
-                    raise RuntimeError("Logic data logger was not initialized")
                 # Persist the flight before the owning GCS tears this process down.
-                data_logger.flush()
+                runtime.flush()
                 if self._gcs_telem_ports:
                     self.send_done_msgs(
                         self._cs_conns, success=plan.state == State.DONE
@@ -407,25 +346,17 @@ class Logic(ManagedProcess):
 
     def close(self) -> None:
         """Flush logs and stop communication resources after the mission exits."""
-        data_logger = self._data_logger
-        if data_logger is not None:
-            data_logger.flush()
-        if self._mav_mng_started and self._mav_mng is not None:
-            self._mav_mng.stop()
-        elif self._ap_conn is not None:
-            self._ap_conn.close()
-        if self._rid_mng is not None:
+        runtime = self._runtime
+        if runtime is not None:
             # The Oracle only expects DONE after a mission ended on its own.
-            self._rid_mng.stop(report_done=self._mission_over)
-        if self._gcs_cmd_fwd_started and self._gcs_cmd_fwd is not None:
-            self._gcs_cmd_fwd.stop()
-        elif self._gcs_cmd_conn is not None:
-            self._gcs_cmd_conn.close()
-
-        for cs_conn in self._cs_conns:
-            cs_conn.close()
-        if data_logger is not None:
-            data_logger.close()
+            runtime.close(report_done=self._mission_over)
+        else:
+            if self._ap_conn is not None:
+                self._ap_conn.close()
+            if self._gcs_cmd_conn is not None:
+                self._gcs_cmd_conn.close()
+            for cs_conn in self._cs_conns:
+                cs_conn.close()
         logging.info(f"Vehicle {self.config['sysid']} logic stopped")
 
 

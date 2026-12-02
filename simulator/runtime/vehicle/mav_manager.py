@@ -10,7 +10,13 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from simulator.helpers.connections.mavlink.streams import decode_unknown_message
+from simulator.helpers.connections.mavlink.customtypes.rid_reception import (
+    MAVLink_rid_reception_message,
+)
+from simulator.helpers.connections.mavlink.streams import (
+    decode_unknown_message,
+    make_json_safe,
+)
 from simulator.runtime.vehicle.state import SIM_EPOCH_NAME, VehicleState
 
 if TYPE_CHECKING:
@@ -18,6 +24,7 @@ if TYPE_CHECKING:
 
     import pymavlink.dialects.v20.ardupilotmega as mavlink
 
+    from simulator.entities.riddata import RIDReception
     from simulator.helpers.connections import MAVConnection
     from simulator.helpers.logging.data_logger import DataLogger
 
@@ -89,7 +96,7 @@ class MAVLinkManager(threading.Thread):
                     {
                         "type": "mavlink_in",
                         "msg_type": msg.get_type(),
-                        "data": msg.to_dict(),  # made JSON-safe by DataLogger
+                        "data": make_json_safe(msg.to_dict()),
                         "time_received": time_received,
                     }
                 )
@@ -162,10 +169,23 @@ class MAVLinkManager(threading.Thread):
             {
                 "type": "mavlink_to_gcs",
                 "msg_type": msg.get_type(),
-                "data": msg.to_dict(),  # made JSON-safe by DataLogger
+                "data": make_json_safe(msg.to_dict()),
                 "time_sent": time.time(),
             }
         )
+
+    def report_rid_rx(self, reception: RIDReception) -> None:
+        """Forward one Remote ID reception to all GCS telemetry links."""
+        if reception.rssi_dbm is None or reception.doppler_hz is None:
+            return
+        beacon = reception.beacon
+        msg = MAVLink_rid_reception_message(
+            beacon_time_usec=round(beacon.last_update * 1e6),
+            transmitter_sysid=beacon.sysid,
+            rssi_dbm=reception.rssi_dbm,
+            doppler_hz=reception.doppler_hz,
+        )
+        self.send_to_gcs(msg)
 
     def send(self, msg: mavlink.MAVLink_message) -> None:
         """Send a MAVLink message and log it."""
@@ -176,7 +196,7 @@ class MAVLinkManager(threading.Thread):
                 {
                     "type": "mavlink_out",
                     "msg_type": msg.get_type(),
-                    "data": msg.to_dict(),  # made JSON-safe by DataLogger
+                    "data": make_json_safe(msg.to_dict()),
                     "time_sent": time.time(),
                 }
             )
