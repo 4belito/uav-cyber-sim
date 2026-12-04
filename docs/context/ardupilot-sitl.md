@@ -61,6 +61,16 @@ file, so setting them has no effect. If you try either, delete
 
 > **Confidence:** Confirmed by SITL + QGC runs with both name sets (2026-12-04)
 
+### ADS-B traffic is not forwarded to GCS links
+
+Each vehicle receives the others as ADS-B traffic (`adsb_injector.py` →
+SERIAL5, emitter type UAV). ArduPlane's default `MAVn_ADSB` stream rate is 5, so
+a Zephyr re-broadcast every other vehicle as `ADSB_VEHICLE` on all its links,
+and QGC drew an airplane icon on top of each copter (ArduCopter's default is 0).
+`vehicle.parm` sets `MAV1_ADSB`…`MAV6_ADSB 0`; avoidance reads the internal
+ADS-B list, not this stream. Verified with a listener on 14550: Zephyr sent the
+copter's `ADSB_VEHICLE` before, nothing after (2026-12-04).
+
 > **Confidence:** Confirmed from repo
 
 ## Gazebo Zephyr Model Structure

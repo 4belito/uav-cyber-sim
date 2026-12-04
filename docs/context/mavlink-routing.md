@@ -304,12 +304,41 @@ the planner machinery can resolve ENU waypoints exactly as the GCS does.
 ## QGC InitialConnectStateMachine Timing
 
 When QGC connects, it runs a state machine that:
-1. Downloads parameters (~10–30 s depending on link latency)
+1. Downloads parameters (near-instant once `~/.config/QGroundControl/ParamCache`
+   holds this firmware's set; ~10–30 s on a first connect)
 2. **Then** downloads the mission via `MISSION_REQUEST_LIST`
 
 QGC **never retries** a mission download if it receives `MAV_MISSION_DENIED`. This is hardcoded and not configurable via ini.
 
 > **Confidence:** Confirmed from current chat (ArduPilot source + QGC binary analysis)
+
+## QGC Downloads the Mission Only Once
+
+QGC reads a vehicle's mission only in `InitialConnectStateMachine`
+(`_stateRequestMission`). Nothing re-triggers `PlanManager::loadFromVehicle`:
+`MISSION_CURRENT` only moves the current index (its `total`/`mission_id` are not
+compared), and `MISSION_ACK`, `HEARTBEAT`, `STATUSTEXT` do not reload. Unsolicited
+`MISSION_COUNT` is ignored outside a QGC transaction. So whatever mission is on
+the vehicle when QGC first connects is what the map shows for the whole run.
+
+With QGC already up, its mission request beat Logic's upload (`count: 0`, no
+waypoints) for 1 copter; with 6 vehicles QGC was slower and got every mission.
+That race is why waypoints appeared "in some notebooks".
+
+**Fix (`simulator/visualizer/QGroundControl/qgc.py`):** when any vehicle flies an
+`AutoPlan`, `QGC.launch()` starts a background thread that binds 14550 itself,
+sends `MISSION_REQUEST_LIST` to each `AutoPlan` vehicle every 0.5 s and waits
+until its `MISSION_COUNT.count` equals the mission file's item count (home
+included; ArduPilot answers `DENIED` mid-upload), then closes the socket and
+starts QGC (fallback after `mission_wait_s`, default 120 s). Polling is needed:
+ArduCopter streams nothing but heartbeats on serial6 until a GCS requests
+streams, so `MISSION_CURRENT` never arrives on its own. SITL's UDP serial is a
+byte stream cut into datagrams, so the listener keeps one parser per sender
+address. Verified 2026-12-04: QGC got `count: 6` for 1 copter and for all 6 of
+the 4-GCS mix, waypoints drawn. Missions uploaded later (interventions,
+ghost-mission attacks) are still not shown — QGC never downloads again.
+
+> **Confidence:** Confirmed (QGC master `PlanManager.cc`/`MissionManager.cc` source + `PlanManagerLog` runs, 2026-12-04)
 
 ## ArduPilot `MissionItemProtocol` Behavior (Confirmed from Source)
 
@@ -336,8 +365,8 @@ mavlink_msg_mission_current_send(chan, seq, num_commands, mission_state, mission
 `num_commands` = `mission.num_commands() - 1` (home excluded).
 
 QGC v5.1.5 does **not** re-download when `total` changes: its debug logs show it
-only updates the current-item index from `MISSION_CURRENT`. This is why QGC shows
-no waypoints when Logic uploads after QGC connected (see `known-issues.md`).
+only updates the current-item index from `MISSION_CURRENT` (see "QGC Downloads
+the Mission Only Once").
 
 > **Confidence:** Confirmed from repo (`ardupilot/libraries/GCS_MAVLink/GCS_Common.cpp:677`); QGC behavior confirmed from QGC `MissionManagerLog`/`PlanManagerLog` output (2026-12-04)
 

@@ -12,16 +12,22 @@ import contextlib
 import glob
 import logging
 import os
+import socket
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import folium
 from IPython.display import display  # type: ignore
+from pymavlink.dialects.v20 import ardupilotmega as mavlink2
 
 from simulator.config import QGC_PATH, Color, SimPort
 from simulator.entities import SimVehicle, Vehicle
+from simulator.helpers.connections.mavlink.customtypes.mission import MissionLoader
 from simulator.helpers.processes import create_process
+from simulator.planner.plans.auto import AutoPlan
 from simulator.visualizer.visualizer import Visualizer
 
 if TYPE_CHECKING:
@@ -105,9 +111,13 @@ class QGC(Visualizer[QGCVehicle]):
     def __init__(
         self,
         gra_origin: GRAPose,
+        mission_wait_s: float = 120.0,
     ):
         super().__init__(gra_origin)
         self.markers: QGCMarkers = []
+        # sysid -> MISSION_COUNT.count (home included) once its AutoPlan is up
+        self.expected_counts: dict[int, int] = {}
+        self.mission_wait_s = mission_wait_s
 
     @property
     def name(self) -> str:
@@ -125,7 +135,104 @@ class QGC(Visualizer[QGCVehicle]):
 
     def launch(self, port_offsets: dict[int, int]):
         """
-        Launch QGroundControl, with its voice announcements disabled.
+        Launch QGroundControl once every `AutoPlan` mission is on its vehicle.
+
+        QGC downloads a vehicle's mission only once, during its initial connect,
+        and never again (`MISSION_CURRENT` only moves its current-item index).
+        Logic uploads the mission right after it connects to SITL, so a QGC that
+        is already up often reads `count: 0` first and never shows the
+        waypoints. So a background thread takes QGC's port itself and asks each
+        `AutoPlan` vehicle for its mission count (`MISSION_REQUEST_LIST`, the
+        same read QGC makes) until it matches the mission file, then frees the
+        port and starts QGC, whose first download then finds the mission.
+        Without `AutoPlan` vehicles QGC starts at once.
+        """
+        if not self._pending_missions():
+            self._launch_qgc()
+            return
+        threading.Thread(
+            target=self._launch_after_uploads, name="qgc-launcher", daemon=True
+        ).start()
+
+    def _pending_missions(self) -> dict[int, int]:
+        """Return the expected mission counts of the vehicles still registered."""
+        return {
+            sysid: count
+            for sysid, count in self.expected_counts.items()
+            if sysid in self.vehicles
+        }
+
+    def _launch_after_uploads(self) -> None:
+        """Wait (up to `mission_wait_s`) for every expected mission, then launch."""
+        pending = self._pending_missions()
+        try:
+            self._wait_for_missions(pending)
+        except Exception:  # never leave the run without QGC
+            logging.exception("🗺️  Waiting for the missions failed")
+        finally:
+            if pending:
+                logging.warning(
+                    "🗺️  Missions not confirmed for vehicles "
+                    f"{sorted(pending)}; QGC may not show their waypoints"
+                )
+            self._launch_qgc()
+
+    def _wait_for_missions(self, pending: dict[int, int]) -> None:
+        """
+        Poll each pending vehicle's mission count on QGC's port; empty `pending`.
+
+        SITL's UDP serial port is a byte stream cut into datagrams, so a packet
+        can span two of them: each sender gets its own parser.
+        """
+        parsers: dict[tuple[str, int], mavlink2.MAVLink] = {}
+        addrs: dict[int, tuple[str, int]] = {}  # sysid -> SITL's serial6 address
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", int(SimPort.QGC_TELEM)))
+        sock.settimeout(0.2)
+        try:
+            deadline = time.monotonic() + self.mission_wait_s
+            next_poll = 0.0
+            while pending and time.monotonic() < deadline:
+                if time.monotonic() >= next_poll:
+                    next_poll = time.monotonic() + 0.5
+                    for sysid in pending.keys() & addrs.keys():
+                        mav = parsers[addrs[sysid]]
+                        req = mav.mission_request_list_encode(sysid, 1, 0)
+                        sock.sendto(req.pack(mav), addrs[sysid])
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except TimeoutError:
+                    continue
+                mav = parsers.setdefault(
+                    addr, mavlink2.MAVLink(None, srcSystem=255, srcComponent=190)
+                )
+                mav.robust_parsing = True
+                try:
+                    msgs = mav.parse_buffer(data) or []
+                except Exception:  # corrupt bytes: drop them, keep listening
+                    continue
+                for msg in msgs:
+                    if msg.get_type() == "BAD_DATA":
+                        continue
+                    sysid = int(msg.get_srcSystem())
+                    addrs.setdefault(sysid, addr)
+                    if (
+                        isinstance(msg, mavlink2.MAVLink_mission_count_message)
+                        and msg.mission_type == 0
+                        and pending.get(sysid) == msg.count
+                    ):
+                        del pending[sysid]
+                        logging.info(
+                            f"🗺️  Vehicle {sysid}: mission on board "
+                            f"({msg.count} items)"
+                        )
+        finally:
+            sock.close()
+
+    def _launch_qgc(self) -> None:
+        """
+        Start QGroundControl, with its voice announcements disabled.
 
         QGC's text-to-speech goes through the system speech-dispatcher, which
         on this kind of host (VNC session, no usable audio) deadlocks on the
@@ -175,4 +282,9 @@ class QGC(Visualizer[QGCVehicle]):
                 )
             )
         self.markers.extend(mtraj)
+        if isinstance(vehicle.plan, AutoPlan):
+            item_count = MissionLoader().load(vehicle.plan.mission_path)
+            self.expected_counts[vehicle.sysid] = item_count
+        else:
+            self.expected_counts.pop(vehicle.sysid, None)
         return QGCVehicle(home=home, marker_traj=mtraj, model=vehicle.model)

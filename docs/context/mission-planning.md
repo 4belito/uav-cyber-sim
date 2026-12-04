@@ -13,10 +13,11 @@ make_start_mission  ← switches to AUTO mode
 make_monitoring     ← waits for mission completion
 ```
 
-QGC downloads the mission once, right after it connects, and usually connects
-before this upload, so it shows no waypoints — see `known-issues.md` ("QGC Never
-Shows the Mission Waypoints"). An earlier version of this file described the
-upload moved after `Plan.arm()`; that change was never committed.
+QGC downloads the mission only once, right after it connects, and this upload
+finishes ~0.7 s after Logic's first heartbeat, so a QGC already running reads
+`count: 0` and never shows the waypoints. The QGC visualizer therefore starts QGC
+only after every `AutoPlan` mission is on board (see `mavlink-routing.md`,
+"QGC Downloads the Mission Only Once").
 
 > **Confidence:** Confirmed from repo (`simulator/planner/plans/auto.py`)
 
@@ -49,8 +50,8 @@ SendMissionItem[1]  ← ...
 SendMissionItem[N-1]← last item; waits for MISSION_ACK(ACCEPTED)
 ```
 
-There is no `PushMissionToGCS` step; earlier docs described one, but it was never
-committed (a candidate fix for the QGC display issue).
+There is no `PushMissionToGCS` step (Logic does not touch the QGC link); the QGC
+display is handled by when QGC is launched.
 
 > **Confidence:** Confirmed from repo (`simulator/planner/actions/upload_mission.py`)
 

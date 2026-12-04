@@ -48,3 +48,17 @@ AVD_F_TIME 2
 
 # Sets how the vehicle behaves after the vehicle has cleanned the nera area
 AVD_F_RCVRY 1
+
+# ===============================
+# ADS-B forwarding to GCS links
+# ===============================
+# ArduPlane streams the ADS-B traffic it receives (the other simulated vehicles)
+# as ADSB_VEHICLE on every MAVLink link by default; QGC then draws an airplane
+# icon on top of each vehicle. ArduCopter's default is already 0. Avoidance
+# uses the internal ADS-B list, not this stream.
+MAV1_ADSB 0
+MAV2_ADSB 0
+MAV3_ADSB 0
+MAV4_ADSB 0
+MAV5_ADSB 0
+MAV6_ADSB 0
