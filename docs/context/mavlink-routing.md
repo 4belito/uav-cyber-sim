@@ -335,9 +335,33 @@ mavlink_msg_mission_current_send(chan, seq, num_commands, mission_state, mission
 ```
 `num_commands` = `mission.num_commands() - 1` (home excluded).
 
-QGC may or may not auto-re-download when `total` changes depending on version. **Do not rely on this** — use `PushMissionToGCS` instead.
+QGC v5.1.5 does **not** re-download when `total` changes: its debug logs show it
+only updates the current-item index from `MISSION_CURRENT`. This is why QGC shows
+no waypoints when Logic uploads after QGC connected (see `known-issues.md`).
 
-> **Confidence:** Confirmed from repo (`ardupilot/libraries/GCS_MAVLink/GCS_Common.cpp:677`)
+> **Confidence:** Confirmed from repo (`ardupilot/libraries/GCS_MAVLink/GCS_Common.cpp:677`); QGC behavior confirmed from QGC `MissionManagerLog`/`PlanManagerLog` output (2026-12-04)
+
+## ArduPilot Echoes Logic's Own HEARTBEAT Back
+
+Logic sends a HEARTBEAT to ArduPilot over its TCP link, and ArduPilot routes it
+back to Logic. That echoed heartbeat has `base_mode=0` (disarmed), so stored as
+"the vehicle's heartbeat" it makes a flying vehicle look disarmed (it once made
+`CheckEndMission` end missions immediately). `MAVLinkManager` keeps only
+autopilot heartbeats (`srcComponent == 1`), and `CheckEndMission` additionally
+fires only on an armed→disarmed transition.
+
+> **Confidence:** Confirmed; fix in `simulator/runtime/vehicle/mav_manager.py` and `monitoring.py`, verified 2026-12-04 (Zephyr AUTO: LAND active → disarm 46 s later)
+
+## pymavlink `recv_match` Drops Non-Matching Messages
+
+`conn.recv_match(type=X, blocking=False)` reads and **discards** every pending
+message that is not `X` until it finds one or the buffer is empty. Two
+`recv_match` calls for different types on the same connection therefore starve
+each other (this once hid every `MISSION_CURRENT` from the GCS intervention
+trigger). Use a single `recv_match()` loop that dispatches on
+`msg.get_type()`.
+
+> **Confidence:** Confirmed; `simulator/gcs.py` uses one dispatch loop, intervention verified 2026-12-04
 
 ## QGC UDPLink Multi-Host Behavior
 

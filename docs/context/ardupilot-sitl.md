@@ -11,12 +11,30 @@ ArduPilot SITL with `--base-port N` binds **multiple** sequential TCP ports for 
 | 5763 | SERIAL2 |
 | 5765 | SERIAL5 |
 
-**Port 5765 = `VehPort.ORC_RID`** — this conflicts with Oracle ZMQ `PUB` sockets if any Oracle has run with the same `port_offset`. SITL exits code 1: `bind failed on port 5765 - Address already in use`.
+If any port SITL wants is already held (e.g. a stale Oracle ZMQ socket from another
+kernel on 5765), SITL exits code 1 (`bind failed on port 5765 - Address already in
+use`) right after briefly listening on 5760, so a client sees `EOF on TCP socket`.
+(SERIAL5 is now redirected with `--serial5=uart:`, so SITL no longer binds +5.)
 
-- High offsets (e.g. `port_offset=320`, base_port=6080) avoid this conflict because none of 6080–6089 are claimed by Oracle.
-- `clean()` runs `fuser -k -KILL` on the entire range [5760, 5780) to clear stale sockets before any simulation start.
+How the simulator avoids this today:
 
-> **Confidence:** Confirmed from SITL log output; see `known-issues.md` for full fix details.
+- `Simulator._find_port_offsets` probes every port of a vehicle's block (our ports,
+  the GCS telemetry window and SITL's own UDP ports) on both TCP and UDP, and skips
+  the whole offset if any is busy. Verified 2026-12-04: with 5765 held, the vehicles
+  took offsets 10/20/30 and flew normally. Ports in `TIME_WAIT` from a run seconds
+  earlier, or a Jupyter kernel's own ZMQ ports (they can land on 9002/9003), also
+  make it skip offsets; that is harmless.
+- `clean()` stops every process any run launched, found by the `UAVSIM_OWNER_PID`
+  marker in its environment (never by name), and frees only Gazebo's fixed master
+  port 11345 with `fuser`. `Simulator.stop()` stops only its own run's processes,
+  so runs in other kernels keep going (two headless runs in parallel verified
+  2026-12-04).
+- **Never probe a SITL port by connecting to it**: SITL exits when a client connects
+  and immediately disconnects. `wait_for_port` checks LISTEN state with `ss -tlnH`
+  (`is_port_listening`) instead, then waits `startup_delay=1.0` s so SITL finishes
+  binding its serial ports before the first MAVLink connection.
+
+> **Confidence:** Confirmed from SITL log output and 2026-12-04 runs.
 
 ---
 
@@ -29,6 +47,19 @@ ArduPilot SITL with `--base-port N` binds **multiple** sequential TCP ports for 
 | `simulator/params/vehicle.parm` | Additional per-vehicle params loaded at runtime |
 
 `plane-zephyr.parm` is derived from `gazebo-zephyr.parm` but with modifications for the project's axis-aligned Gazebo model.
+
+### Do not restrict MAVLink by GCS sysid
+
+Don't put `MAV_GCS_SYSID` + `MAV_OPTIONS` bit 0 ("accept MAVLink only from the GCS
+sysid") in a `.parm`. With `MAV_GCS_SYSID 1` + `MAV_OPTIONS 1`, ArduPilot ignores
+QGC (sysid 255) entirely: no command acks, no mission download (verified
+2026-12-04). Logic still works only because it talks as `connection_id(sysid)`,
+which is 1 just for vehicle 1. These are today's names for the older
+`SYSID_MYGCS` / `MAVn_OPTIONS`; this ArduPilot ignores the old names in a defaults
+file, so setting them has no effect. If you try either, delete
+`simulator/ardupilot_logs/veh_N/eeprom.bin` afterwards (see below).
+
+> **Confidence:** Confirmed by SITL + QGC runs with both name sets (2026-12-04)
 
 > **Confidence:** Confirmed from repo
 

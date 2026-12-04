@@ -355,6 +355,8 @@ class Oracle:
             f"🏁 Starting Oracle with {len(self.sysids)} vehicles and "
             f"{len(self.gcss)} GCSs"
         )
+        if not self.rid_enabled:
+            logging.info("Remote ID relay disabled: vehicles send only")
 
         for thread in self.rid_in_threads.values():
             thread.start()
@@ -518,7 +520,7 @@ class Oracle:
     def retransmit_rid(self, sysid: int):
         """Retransmit Remote IDs to neighbor Vehicles (one-shot per update)."""
         if not self.rid_enabled:
-            logging.info(f"Remote ID relay disabled: vehicle {sysid} sends only")
+            logging.debug(f"Remote ID relay disabled: vehicle {sysid} sends only")
             return
         channel_log = self._channel_logs.get(sysid)
         while not self.stop_sys[sysid].is_set():

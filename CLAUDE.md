@@ -149,12 +149,12 @@ After cloning: `git submodule update --init --recursive`
 Detailed architecture notes, confirmed behaviors, known bugs and fixes live in [`docs/context/`](docs/context/):
 
 - [`mavlink-routing.md`](docs/context/mavlink-routing.md) — port map, QGC connection model, ArduPilot MissionItemProtocol behavior
-- [`mission-planning.md`](docs/context/mission-planning.md) — AutoPlan order, upload protocol, PushMissionToGCS; GuidedWaypointPlan ArduPlane (PlaneTakeOff/PlaneGoTo/PlaneLand, AUTOLAND_DIR_OFF, origin_heading threading)
+- [`mission-planning.md`](docs/context/mission-planning.md) — AutoPlan order, upload protocol (MISSION_COUNT resend, non-blocking steps); GuidedWaypointPlan ArduPlane (PlaneTakeOff/PlaneGoTo/PlaneLand, AUTOLAND_DIR_OFF, origin_heading threading)
 - [`ardupilot-sitl.md`](docs/context/ardupilot-sitl.md) — parm files, Gazebo Zephyr axis alignment, TECS/L1 tuning, plane-zephyr SITL physics model, frame-string routing, JSON model ROMFS gotcha, AUTOLAND parameters (WP_DIST/WP_ALT/DIR_OFF)
 - [`copter-iris-sitl.md`](docs/context/copter-iris-sitl.md) — copter-iris frame: iris.json physics, copter-iris.parm, ROMFS auto-rebuild, trajectory equivalence vs gazebo-iris
 - [`gazebo-models.md`](docs/context/gazebo-models.md) — color template system (Jinja2), OGRE material scripts, physics/ardupilot/color_template layout, URI replacement pitfall
 - [`mitm-attacks.md`](docs/context/mitm-attacks.md) — MITM attack taxonomy: strategy classes (passthrough/blackout/intervention/hijack-pursuit/spoof-gcs/cloak-position/ghost-mission), StealthModeMask, and attack-family → notebook map
 - [`rid-localization.md`](docs/context/rid-localization.md) — spoofer localization: Oracle radio channel (RIDFrame, rssi_dbm/doppler_hz), observer RID_RX reports, GCS RIDLocalizer with pluggable estimators (RSSI multilateration, Doppler UKF), TrajectoryPlan, the Doppler game (GamePlan, ObserverGameController, worker-process planning), broadcast-position range quirk, scoring window, SCALE caveat for Doppler
-- [`known-issues.md`](docs/context/known-issues.md) — fixed bugs and their root causes
+- [`known-issues.md`](docs/context/known-issues.md) — open, experimentally reproduced issues only (fixed ones are removed; their lessons live in the topical files)
 
 When a session uncovers something non-obvious worth preserving here — a bug's root cause, a subtle hardware/firmware/simulator behavior, a workaround for a specific issue — proactively ask the user for permission to add or update the relevant `docs/context/*.md` file before ending the task. Don't update these files silently or without being asked.

@@ -55,15 +55,15 @@ def clear_stale_run_guard() -> None:
 
     QGC guards against a second instance with a Qt `QSharedMemory` segment
     (keyed by a `/tmp/qipc_sharedmemory_*` file). Qt destroys it when the last
-    process detaches, but a QGC killed with SIGKILL — as `clean()` and
-    `Simulator.stop()` do — never detaches, so the segment survives and the next
-    launch shows only an "A second instance of QGroundControl is already
-    running" dialog (its output is discarded, so nothing else tells you).
+    process detaches, but a QGC killed with SIGKILL never detaches, so the
+    segment survives and the next launch shows only an "A second instance of
+    QGroundControl is already running" dialog (its output is discarded, so
+    nothing else tells you).
 
     With no QGC process alive, any such segment with nothing attached is stale
-    and safe to remove. `Simulator.stop()` now SIGTERMs QGC first, but this
-    stays as the safety net for a QGC that was hard-killed anyway (e.g. by
-    `clean()`'s name sweep, or a QGC that ignores SIGTERM).
+    and safe to remove. `Simulator.stop()` and `clean()` SIGTERM QGC first, but
+    this stays as the safety net for a QGC that was hard-killed anyway (one that
+    ignored SIGTERM for the grace period, or killed outside the simulator).
     """
     alive = subprocess.run(["pgrep", "-x", "QGroundControl"], capture_output=True)
     if alive.returncode == 0:

@@ -18,32 +18,15 @@ from simulator.config import (
     RUNTIME_GAZEBO_MODELS,
     RUNTIME_GAZEBO_WORLDS,
 )
-from simulator.helpers.processes import PROCESS_REGISTRY, stop_registered
+from simulator.helpers.processes import (
+    PROCESS_REGISTRY,
+    stop_registered,
+    terminate_marked,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
-
-# `pkill -f` patterns for every process the simulator spawns. Matching the
-# inner command also kills its `xterm`/`bash -c` wrapper, so wrappers need no
-# entry of their own.
-ALL_PROCESSES = [
-    # One pattern for every `python3 -m simulator.<module>` child.
-    "python3 -m simulator.",
-    # ArduPilot SITL binaries ("arducopter" also matches "arducopter-heli").
-    "arduplane",
-    "arducopter",
-    "ardurover",
-    "ardusub",
-    # Visualizers.
-    "gazebo",
-    "gzserver",
-    "gzclient",
-    "QGroundControl",
-    # Live Gazebo markers (`simulator/visualizer/gazebo/live_markers.py`).
-    "marker_bridge",
-    # ADS-B virtual serial cable.
-    "socat",
-]
 
 ALL_FOLDERS = [
     DATA_PATH,
@@ -54,53 +37,17 @@ ALL_FOLDERS = [
 ]
 
 
-def graceful_terminate(patterns: list[str], grace: float = 2.0) -> None:
+def clean_adsb_ptys(sysids: Iterable[int] | None = None) -> None:
     """
-    Send SIGTERM to matching processes and wait up to `grace`s for them to go.
+    Remove socat PTY symlinks (`/tmp/adsb_<sysid>_*`) left by a run.
 
-    Name-based fallback for processes missing from the process registry (see
-    `simulator.helpers.processes.terminate_groups` for the registered ones).
-    Lets a managed process (see `simulator.helpers.shutdown.ManagedProcess`)
-    wind down its work loops and flush before a harder
-    `kill_processes` sweep arrives. Processes without a handler just exit on the
-    default SIGTERM action; any still alive once `grace` elapses are left for
-    the SIGKILL sweep. Matching is by `pkill -f`, so a pattern reaches the real
-    process regardless of any `xterm`/`bash -c` wrapper it was launched in.
+    `sysids` limits it to those vehicles (a run's own); default: all of them.
     """
-    for pattern in patterns:
-        subprocess.run(["pkill", "-TERM", "-f", pattern], check=False)
-
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        still_alive = any(
-            subprocess.run(["pgrep", "-f", p], capture_output=True).returncode == 0
-            for p in patterns
-        )
-        if not still_alive:
-            break
-        time.sleep(0.05)
-
-
-def kill_processes(victims: list[str], wait_timeout: float = 2.0) -> None:
-    """Kill all related processes and wait until they are gone."""
-    for process in victims:
-        subprocess.run(["pkill", "-9", "-f", process], check=False)
-
-    deadline = time.monotonic() + wait_timeout
-    while time.monotonic() < deadline:
-        still_alive = [
-            p
-            for p in victims
-            if subprocess.run(["pgrep", "-f", p], capture_output=True).returncode == 0
-        ]
-        if not still_alive:
-            break
-        time.sleep(0.05)
-
-
-def clean_adsb_ptys() -> None:
-    """Remove stale socat PTY symlinks from previous runs."""
-    for path in glob.glob("/tmp/adsb_*"):
+    if sysids is None:
+        paths = glob.glob("/tmp/adsb_*")
+    else:
+        paths = [p for s in sysids for p in glob.glob(f"/tmp/adsb_{s}_*")]
+    for path in paths:
         with contextlib.suppress(OSError):
             os.unlink(path)
 
@@ -147,46 +94,48 @@ def _close_oracles() -> None:
     Oracle.close_active_instances()
 
 
-def _kill_stale_sim_sockets(
-    base: int = 5760, span: int = 20, extra_ports: tuple[int, ...] = (11345,)
-) -> None:
-    """
-    Kill any process holding a TCP port in the simulation range.
+# Gazebo's master port: one per machine, so a stale `gzserver` on it (e.g. one
+# started outside the simulator) cannot be allocated around like vehicle ports.
+GAZEBO_MASTER_PORT = 11345
 
-    SITL binds sequential ports starting at base (SERIAL0–SERIAL9). If a
-    previous Oracle ZMQ socket in another kernel holds e.g. port base+5
-    (ORC_RID / SERIAL5), SITL will fail to bind it and exit.  `fuser -k`
-    works without root on processes owned by the same user.
 
-    ``extra_ports`` covers non-contiguous ports outside that range. The Gazebo
-    master binds 11345; a stale ``gzserver`` left there makes the next Gazebo
-    launch abort with "Address already in use", so it is freed here too.
+def _free_gazebo_master_port() -> None:
     """
-    ports = [f"{port}/tcp" for port in range(base, base + span)]
-    ports += [f"{port}/tcp" for port in extra_ports]
-    subprocess.run(["fuser", "-k", "-KILL", *ports], capture_output=True)
-    time.sleep(0.5)
+    Kill whatever still holds Gazebo's master TCP port.
+
+    A stale `gzserver` there makes the next Gazebo launch abort with "Address
+    already in use". Vehicle ports need no such sweep: `Simulator` probes each
+    vehicle's whole port block and skips busy ones. `fuser -k` works without root
+    on processes owned by the same user.
+    """
+    result = subprocess.run(
+        ["fuser", "-k", "-KILL", f"{GAZEBO_MASTER_PORT}/tcp"], capture_output=True
+    )
+    if result.returncode == 0:  # something was holding it
+        time.sleep(0.5)
 
 
 def clean(
-    victim_processes: list[str] = ALL_PROCESSES,
     del_folders: list[Path] | None = None,
     reset_folders: list[Path] = ALL_FOLDERS,
 ) -> None:
     """
-    End the simulation and free all ports it used.
+    End every simulation run and wipe the output folders, for a fresh experiment.
 
-    Every registered process group (see `simulator.helpers.processes`) is
-    stopped gracefully first, whoever launched it, so processes still running
-    flush their data and QGroundControl/Gazebo exit cleanly; the name-based
-    SIGKILL sweep then catches anything unregistered.
+    Stops every process any run launched (whichever kernel or script started
+    it): first the registered process groups (see `simulator.helpers.processes`),
+    gracefully, so running processes flush their data and QGroundControl/Gazebo
+    exit cleanly; then any other process carrying a run marker
+    (`terminate_marked`). Processes the simulator did not start are never
+    touched, whatever their name, and neither are the kernels/scripts that own
+    runs.
     """
     if del_folders is None:
         del_folders = []
     _close_oracles()
     stop_registered()
-    kill_processes(victim_processes)
-    _kill_stale_sim_sockets()
+    terminate_marked()
+    _free_gazebo_master_port()
     clean_adsb_ptys()
     for folder in reset_folders + del_folders:
         del_folder(folder)

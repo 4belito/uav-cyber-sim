@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 from simulator.config import LOGS_PATH
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Container, Iterable
 
 # Launch registry: one JSON line per process group started by this simulator.
 PROCESS_REGISTRY = LOGS_PATH / "processes.jsonl"
@@ -98,7 +98,18 @@ def create_process(
         env["DISPLAY"] = display_env
         # xterm for SSH/container/snap: under a snap lib path gnome-terminal
         # dies with "libpthread.so.0: undefined symbol __libc_pthread_init".
-        if "SSH_CONNECTION" in env or "REMOTE_CONTAINERS" in env or "SNAP" in env:
+        # VS Code (snap) terminals drop `SNAP` but keep GTK paths into /snap,
+        # which is enough to break it, so check those too.
+        snap_gtk = any(
+            env.get(var, "").startswith("/snap/")
+            for var in ("GTK_PATH", "GTK_EXE_PREFIX", "GIO_MODULE_DIR", "LOCPATH")
+        )
+        if (
+            "SSH_CONNECTION" in env
+            or "REMOTE_CONTAINERS" in env
+            or "SNAP" in env
+            or snap_gtk
+        ):
             terminal_cmd = [
                 "xterm",
                 "-fa",
@@ -405,6 +416,131 @@ def _rewrite_registry(records: list[ProcessRecord]) -> None:
         tmp.replace(PROCESS_REGISTRY)
     except OSError as e:
         logging.warning(f"Could not update the process registry: {e}")
+
+
+# --- Sweep by run marker -----------------------------------------------------
+# The registry only knows the groups it launched. Anything else a run started (a
+# grandchild that left its group, the program inside a visible terminal, a
+# process whose registry line was lost) is found by the `OWNER_PID_ENV` marker
+# every launched process inherits. Unlike a command-line name match, this never
+# reaches a process the simulator did not start.
+
+_MARKER = f"{OWNER_PID_ENV}=".encode()
+
+
+def _run_marker(pid: int) -> int | None:
+    """Return the `OWNER_PID_ENV` value in `pid`'s environment (None if absent)."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            environ = f.read()
+    except OSError:
+        return None  # gone, or another user's process
+    for entry in environ.split(b"\0"):
+        if entry.startswith(_MARKER):
+            value = entry[len(_MARKER) :]
+            return int(value) if value.isdigit() else None
+    return None
+
+
+def _ppid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    fields = raw[raw.rfind(")") + 2 :].split()
+    try:
+        return int(fields[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _self_and_ancestors() -> set[int]:
+    pids: set[int] = set()
+    pid: int | None = os.getpid()
+    while pid is not None and pid > 1 and pid not in pids:
+        pids.add(pid)
+        pid = _ppid(pid)
+    return pids
+
+
+def find_marked(owners: Container[int] | None = None) -> set[int]:
+    """
+    Live processes some run launched: those carrying the `OWNER_PID_ENV` marker.
+
+    `owners` limits it to the runs of those owner pids (default: every run).
+    `/proc/<pid>/environ` shows only the environment a process started with, so
+    the kernel or script that owns a run (it sets the marker in its own
+    `os.environ` at launch) never matches. This process and its ancestors are
+    excluded too: a shell left open in a simulator terminal inherits the marker,
+    and a script started from it must not kill itself or that shell.
+    """
+    found: set[int] = set()
+    exclude = _self_and_ancestors()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid in exclude:
+            continue
+        owner = _run_marker(pid)
+        if owner is None:
+            continue
+        if owners is not None and owner not in owners:
+            continue
+        if pid_alive(pid):
+            found.add(pid)
+    return found
+
+
+def _signal_pids(pids: Iterable[int], sig: signal.Signals) -> None:
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, sig)
+
+
+def _reap_pids(pids: Iterable[int]) -> None:
+    """Collect those of `pids` that are our exited children (no zombies left)."""
+    for pid in pids:
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
+def terminate_marked(
+    owners: Container[int] | None = None,
+    grace: float = 2.0,
+    poll: float = 0.05,
+) -> int:
+    """
+    Stop every process `find_marked` returns: SIGTERM, then SIGKILL laggards.
+
+    SIGTERM first so managed processes flush their data and QGroundControl/Gazebo
+    exit cleanly; whatever ignores it for `grace` seconds is force-killed.
+    Returns how many processes were signalled.
+    """
+    targets = find_marked(owners)
+    if not targets:
+        return 0
+    n = len(targets)
+    _signal_pids(targets, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while targets and time.monotonic() < deadline:
+        time.sleep(poll)
+        _reap_pids(targets)
+        targets = {p for p in targets if pid_alive(p)}
+    if targets:
+        logging.debug(f"Processes {sorted(targets)} ignored SIGTERM; killing")
+        _signal_pids(targets, signal.SIGKILL)
+        deadline = time.monotonic() + 1.0
+        while targets and time.monotonic() < deadline:
+            time.sleep(poll)
+            _reap_pids(targets)
+            targets = {p for p in targets if pid_alive(p)}
+    return n
 
 
 SimProcesses = list[SimProcess]

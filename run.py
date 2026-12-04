@@ -1,36 +1,41 @@
 """
 Multi-UAV Mission Launcher.
 
-This script mirrors the `5-many_uavs` notebook but exposes CLI switches to pick
-between the lightweight run (default), Gazebo, or QGroundControl visualizers.
+This script mirrors the `4-GCSs_many_uavs` notebook but exposes a CLI switch to
+pick between the lightweight run (default), Gazebo, or QGroundControl
+visualizers. Each color is one GCS owning its block of vehicles; every vehicle
+flies a small square `AutoPlan` and lands.
 
 Usage:
-    python run.py --visualizer novis|gazebo|qgc
+    python run.py --visualizer novis|gazebo|QGroundControl
 """
 
-import argparse
-from typing import Callable, Tuple, cast
+from __future__ import annotations
 
-from simulator import Simulator
-from simulator.config import DATA_PATH, Color
-from simulator.helpers import ALL_PROCESSES, clean
+import argparse
+from typing import TYPE_CHECKING
+
+from simulator import Oracle, Simulator
+from simulator.config import Color, Model
+from simulator.entities import SimGCS, SimVehicle
+from simulator.helpers import SimProcess, clean
 from simulator.helpers.coordinates import ENUPose, GRAPose
 from simulator.planner import AutoPlan, Plan
-from simulator.visualizer import (
-    QGC,
-    Gazebo,
-    GazMarker,
-    NoVisualizer,
-    QGCMarker,
-    SimVehicle,
-    Visualizer,
-)
-from simulator.entities.simvehicle import Vehicle
+from simulator.visualizer import QGC, Gazebo, GazMarker, NoVisualizer, QGCMarker
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from simulator.entities import VehT
+    from simulator.visualizer import Visualizer
 
 VISUALIZER_CHOICES = ("novis", "gazebo", "QGroundControl")
 GAZEBO_WORLD = "simulator/visualizer/gazebo/worlds/runway.world"
+TIMEOUT_S = 300.0  # sim seconds; a hung vehicle ends the run instead of blocking
 
-vis_trajs: dict[str, Callable[[int, int, float], Tuple[float, float, float, float]]] = {
+# Home of vehicle j of GCS i, as (east, north, up, heading) relative to the origin.
+vis_trajs: dict[str, Callable[[int, int, float], tuple[float, float, float, float]]]
+vis_trajs = {
     "novis": lambda i, j, side_len: (i * 50 * side_len, j * 50 * side_len, 0.0, 0.0),
     "QGroundControl": lambda i, j, side_len: (
         (i - 4) * 1.5 * side_len,
@@ -58,7 +63,7 @@ vis_uavs_per_gcs: dict[str, int] = {
 }
 
 
-def parse_args():
+def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description="Launch many-UAV mission runs")
     parser.add_argument(
@@ -70,115 +75,93 @@ def parse_args():
     return parser.parse_args()
 
 
-def make_visualizer(
-    choice: str, gra_origin: GRAPose, enu_origin: ENUPose
-) -> Visualizer[Vehicle]:
-    """Create the requested visualizer."""
-    match choice:
-        case "gazebo":
-            gaz = Gazebo(gra_origin, world_path=GAZEBO_WORLD)
-            origin_gaz = GazMarker(
-                name="origin",
-                group="origin",
-                pos=enu_origin.unpose(),
-                color=Color.WHITE,
-            )
-            gaz.markers.append(origin_gaz)
-            vis = gaz
-        case "QGroundControl":
-            qgc = QGC(gra_origin)
-            origin_qgc = QGCMarker(
-                name="origin",
-                pos=gra_origin.unpose(),
-                color=Color.WHITE,
-            )
-            qgc.markers.append(origin_qgc)
-            vis = qgc
-        case "novis":
-            vis = NoVisualizer(gra_origin)
-        case _:
-            raise ValueError(f"Unknown visualizer choice: {choice}")
-    return cast(Visualizer[Vehicle], vis)
-
-
-def main():
-    """Launch a multi-UAV simulation and monitors mission completion."""
-    args = parse_args()
-    clean(
-        victim_processes=[
-            proc for proc in ALL_PROCESSES if proc not in {args.visualizer, "run.py"}
-        ]
+def make_gazebo(gra_origin: GRAPose, enu_origin: ENUPose) -> Gazebo:
+    """Create Gazebo on the runway world, with an origin marker."""
+    gaz = Gazebo(gra_origin, world_path=GAZEBO_WORLD)
+    gaz.markers.append(
+        GazMarker(
+            name="origin", group="origin", pos=enu_origin.unpose(), color=Color.WHITE
+        )
     )
+    return gaz
 
-    ## Simulation Positions and Paths
-    gra_origin = GRAPose(lat=-35.3633280, lon=149.1652241, alt=0, heading=0)
-    enu_origin = ENUPose(x=0, y=0, z=gra_origin.alt, heading=gra_origin.heading)
-    visualizer = make_visualizer(args.visualizer, gra_origin, enu_origin)
 
-    gcs_colors = vis_gcs_colors[args.visualizer]
-    n_uavs_per_gcs = vis_uavs_per_gcs[args.visualizer]
+def make_qgc(gra_origin: GRAPose) -> QGC:
+    """Create QGroundControl with an origin marker."""
+    qgc = QGC(gra_origin)
+    qgc.markers.append(
+        QGCMarker(name="origin", pos=gra_origin.unpose(), color=Color.WHITE)
+    )
+    return qgc
+
+
+def build_scenario(visualizer: str, gra_origin: GRAPose, enu_origin: ENUPose) -> Oracle:
+    """One GCS per color, each owning its block of square-mission vehicles."""
+    gcs_colors = vis_gcs_colors[visualizer]
+    n_uavs_per_gcs = vis_uavs_per_gcs[visualizer]
+    layout = vis_trajs[visualizer]
     side_len = 8
     altitude = 5
+    model = Model.IRIS
 
-    base_homes = ENUPose.list(
-        [
-            vis_trajs[args.visualizer](i, j, side_len)
-            for i in range(len(gcs_colors))
-            for j in range(n_uavs_per_gcs)
-        ]
+    orac = Oracle(rid_enabled=False)
+    sysid = 0
+    for i, color in enumerate(gcs_colors):
+        gcs = SimGCS(name=f"{color.name}_{color.emoji}")
+        for j in range(n_uavs_per_gcs):
+            sysid += 1
+            base_home = ENUPose(*layout(i, j, side_len))
+            plan = AutoPlan.square_traj(
+                side_len=side_len,
+                alt=altitude,
+                name="simple_auto_plan",
+                sysid=sysid,
+                gra_origin=gra_origin,
+                relative_home=base_home,
+                firmware=model.firmware,
+            )
+            veh = SimVehicle.from_relative(
+                sysid=sysid,
+                plan=plan,
+                color=color,
+                enu_origin=enu_origin,
+                relative_home=base_home,
+                relative_path=Plan.create_square_path(side_len=side_len, alt=altitude),
+                model=model,
+            )
+            gcs.own(veh)
+        orac.add_gcs(gcs)
+    return orac
+
+
+def run_with(visualizer: Visualizer[VehT], orac: Oracle) -> None:
+    """Launch the scenario in `orac` with `visualizer` and fly until done."""
+    simulator = Simulator(
+        oracle=orac,
+        visualizer=visualizer,
+        terminals=[SimProcess.GCS],
+        verbose=1,
     )
+    simulator.run(timeout=TIMEOUT_S)
 
-    base_paths = [
-        Plan.create_square_path(side_len=side_len, alt=altitude) for _ in base_homes
-    ]
 
-    enu_homes = enu_origin.to_abs_all(base_homes)
-    gra_homes = gra_origin.to_abs_all(base_homes)
-    enu_wptrajs = [
-        enu_home.to_abs_all(base_path)
-        for enu_home, base_path in zip(enu_homes, base_paths)
-    ]
-    gra_wptrajs = [
-        gra_home.to_abs_all(base_path)
-        for gra_home, base_path in zip(gra_homes, base_paths)
-    ]
+def main() -> None:
+    """Launch a multi-UAV simulation and monitor mission completion."""
+    args = parse_args()
+    clean()
 
-    ## Create Vehicles
-    sysids = range(1, len(base_homes) + 1)
-    colors: list[Color] = []
-    for color in gcs_colors:
-        colors.extend([color] * n_uavs_per_gcs)
+    gra_origin = GRAPose(lat=-35.3633280, lon=149.1652241, alt=0, heading=0)
+    enu_origin = ENUPose(x=0, y=0, z=gra_origin.alt, heading=gra_origin.heading)
+    orac = build_scenario(args.visualizer, gra_origin, enu_origin)
 
-    vehs: list[SimVehicle] = []
-    for sysid, enu_home, gra_wptraj, enu_wptraj, color in zip(
-        sysids, enu_homes, gra_wptrajs, enu_wptrajs, colors
-    ):
-        mission_path = DATA_PATH / f"mission_{sysid}.waypoints"
-        plan = AutoPlan(
-            name="simple_auto_plan",
-            mission_path=str(mission_path),
-        )
-        plan.save_basic_mission(
-            sysid=sysid,
-            gra_wps=GRAPose.unpose_all(gra_wptraj),
-        )
-
-        veh = SimVehicle(
-            sysid=sysid,
-            gcs_name=f"{color.name}_{color.emoji}",
-            plan=plan,
-            color=color,
-            home=enu_home,
-            waypoints=ENUPose.unpose_all(enu_wptraj),
-        )
-        vehs.append(veh)
-
-    simulator = Simulator(visualizer=visualizer, terminals=["gcs"], verbose=1)
-    for veh in vehs:
-        simulator.add_vehicle(veh)
-
-    orac = simulator.launch()
-    orac.run()
+    # One branch per visualizer: `Simulator` is generic in its vehicle type.
+    match args.visualizer:
+        case "gazebo":
+            run_with(make_gazebo(gra_origin, enu_origin), orac)
+        case "QGroundControl":
+            run_with(make_qgc(gra_origin), orac)
+        case _:
+            run_with(NoVisualizer(gra_origin), orac)
 
 
 if __name__ == "__main__":

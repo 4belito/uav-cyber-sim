@@ -26,13 +26,7 @@ from simulator.config import (
 )
 from simulator.entities import VehT
 from simulator.external.sitl import resolve_sitl_build
-from simulator.helpers.cleanup import (
-    ALL_PROCESSES,
-    clean_adsb_ptys,
-    graceful_terminate,
-    kill_processes,
-    reset_run_outputs,
-)
+from simulator.helpers.cleanup import clean_adsb_ptys, reset_run_outputs
 from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.math import connection_id
 from simulator.helpers.processes import (
@@ -41,6 +35,7 @@ from simulator.helpers.processes import (
     create_process,
     stop_registered,
     terminate_groups,
+    terminate_marked,
 )
 from simulator.runtime.manifest import RunManifest, build_manifest, write_manifest
 from simulator.runtime.vehicle_launcher import launch_vehicle
@@ -333,17 +328,19 @@ class Simulator(Generic[VehT]):
         at once and *gracefully* first (SIGTERM): the GCS, Logic, MITM and ADS-B
         processes flush their data (see `ManagedProcess`), and QGroundControl /
         Gazebo exit cleanly; only what ignores SIGTERM for 2 s is SIGKILLed.
-        This returns as soon as everything is gone. A name-based sweep then
-        catches anything unregistered (e.g. the inner process of a visible
-        terminal, which gets a moment to flush on its SIGHUP).
+        This returns as soon as everything is gone. A sweep by run marker then
+        catches anything unregistered that *this* run launched (e.g. the inner
+        process of a visible terminal), the same way (`terminate_marked`).
+
+        Only this run is touched: another kernel's simulation, and any process the
+        simulator did not start, keep running.
         """
         # Release the Oracle's in-process sockets before hunting port holders.
         self.oracle.close()
         n = stop_registered(owners={os.getpid()})
         self.unassigned_procs.clear()
-        graceful_terminate(["python3 -m simulator."], grace=1.0)
-        kill_processes(ALL_PROCESSES)
-        clean_adsb_ptys()
+        terminate_marked(owners={os.getpid()})
+        clean_adsb_ptys(sysids=self.oracle.vehicles)
         logging.info(f"🛑 Simulation stopped ({n} process groups)")
 
     def _launch_unassigned_vehicles(self) -> None:
