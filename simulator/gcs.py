@@ -225,7 +225,7 @@ class GCS(ManagedProcess):
         if veh_config["owner"]:
             # With a MITM interposed, send commands to its listener, not straight
             # to Logic.
-            cmd_base = VehPort.MITM_CMD if veh_config["mitm"] else VehPort.GCS_CMD
+            cmd_base = VehPort.MITM_CMD if veh_config["mitm"] else VehPort.LOGIC_CMD
             cmd_conn = create_udp_conn(
                 base_port=cmd_base,
                 offset=veh_config["veh_port_offset"],

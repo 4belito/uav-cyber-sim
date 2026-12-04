@@ -155,7 +155,7 @@ def _kill_stale_sim_sockets(
 
     SITL binds sequential ports starting at base (SERIAL0–SERIAL9). If a
     previous Oracle ZMQ socket in another kernel holds e.g. port base+5
-    (RID_DOWN / SERIAL5), SITL will fail to bind it and exit.  `fuser -k`
+    (ORC_RID / SERIAL5), SITL will fail to bind it and exit.  `fuser -k`
     works without root on processes owned by the same user.
 
     ``extra_ports`` covers non-contiguous ports outside that range. The Gazebo

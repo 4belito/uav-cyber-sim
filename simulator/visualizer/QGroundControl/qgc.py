@@ -116,7 +116,7 @@ class QGC(Visualizer[QGCVehicle]):
 
     def add_sitl_args(self, vehicle: SimVehicle) -> list[str]:
         """Add QGroundControl telematry serial port."""
-        return ["--serial6", f"udpclient:127.0.0.1:{SimPort.QGC}"]
+        return ["--serial6", f"udpclient:127.0.0.1:{SimPort.QGC_TELEM}"]
 
     def gra_home(self, vehicle: SimVehicle) -> GRAPose:
         """Return the home position for a given Vehicle."""

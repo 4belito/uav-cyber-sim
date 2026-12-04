@@ -264,10 +264,10 @@ class Oracle:
         # Sockets
         self._zmq_ctx = zmq.Context()
         self.rid_in_socks = create_zmq_sockets(
-            self._zmq_ctx, VehPort.RID_UP, zmq.SUB, veh_port_offsets
+            self._zmq_ctx, VehPort.LOGIC_RID, zmq.SUB, veh_port_offsets
         )
         self.rid_out_socks = create_zmq_sockets(
-            self._zmq_ctx, VehPort.RID_DOWN, zmq.PUB, veh_port_offsets
+            self._zmq_ctx, VehPort.ORC_RID, zmq.PUB, veh_port_offsets
         )
         self.done_sock = create_zmq_socket(
             self._zmq_ctx, zmq.ROUTER, SimPort.ORC_DONE, offset=port_offset

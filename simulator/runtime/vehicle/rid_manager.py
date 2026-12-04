@@ -68,16 +68,16 @@ class RIDManager:
         # ZMQ
         self._ctx = zmq.Context()
         self._in_sock = create_zmq_socket(
-            self._ctx, zmq.SUB, VehPort.RID_DOWN, port_offset
+            self._ctx, zmq.SUB, VehPort.ORC_RID, port_offset
         )
         self._out_sock = create_zmq_socket(
-            self._ctx, zmq.PUB, VehPort.RID_UP, port_offset
+            self._ctx, zmq.PUB, VehPort.LOGIC_RID, port_offset
         )
 
         self._adsb_out_sock = create_zmq_socket(
             self._ctx,
             zmq.PUB,
-            VehPort.ADSB,
+            VehPort.LOGIC_ADSB,
             port_offset,
         )
 

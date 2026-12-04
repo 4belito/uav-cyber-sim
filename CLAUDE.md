@@ -72,7 +72,7 @@ Each simulated vehicle spawns multiple OS processes, launched in order MITM -> s
 - **ADS-B Injector** (`simulator/adsb_injector.py`): Injects nearby traffic into ArduPilot
 - **GCS** (`simulator/gcs.py`): Monitors telemetry for a group of vehicles
 
-A single **Oracle** (`simulator/oracle.py`) coordinates all vehicles via ZMQ ROUTER/DEALER sockets — collecting positions, distributing Remote ID beacons, and detecting mission completion.
+A single **Oracle** (`simulator/oracle.py`) coordinates all vehicles over ZMQ — PUB/SUB for collecting positions and distributing Remote ID beacons, ROUTER/DEALER for detecting mission completion.
 
 ### Communication Stack
 
@@ -84,11 +84,23 @@ ArduPilot SITL <--TCP--> Logic <--UDP--> [MITM proxy, optional] <--UDP--> GCS
 
 Port allocation is managed in [simulator/config.py](simulator/config.py) with per-vehicle offsets:
 
-- ARP: `5760 + offset` (plus `ARP2`/`ARP3` at `5762`/`5763` for SITL's SERIAL1/SERIAL2)
-- ADSB: `5761 + offset`
-- RID: `5764-5765 + offset`
-- GCS_CMD: `5766 + offset`
+- ARP_SERIAL0: `5760 + offset` (plus `ARP_SERIAL1`/`ARP_SERIAL2` at `5762`/`5763` for SITL's SERIAL1/SERIAL2)
+- LOGIC_ADSB: `5761 + offset`
+- LOGIC_RID/ORC_RID: `5764`/`5765 + offset`
+- LOGIC_CMD: `5766 + offset`
 - MITM_TELEM/MITM_CMD: `5767`/`5768 + offset` (only used when the MITM proxy is enabled for that vehicle)
+
+### Port Naming Rule
+
+Every port constant in [simulator/config.py](simulator/config.py) (`VehPort`, `SimPort`, `GCS_TELEM_WINDOW`) is named `<OWNER>_<CONTENT>`. Follow this rule whenever you add or rename a port:
+
+- **`OWNER` is the process that opens (binds) the port**, not the process that connects to it. Use only these tokens: `ARP` (ArduPilot SITL), `LOGIC`, `ORC` (Oracle), `GCS`, `MITM`, `QGC`. Add a new token only for a new process.
+- **`CONTENT` is what the port carries**: `CMD`, `TELEM`, `RID`, `ADSB`, `DONE`, `SERIAL<n>`. Do not put a direction (`UP`, `DOWN`, `IN`, `OUT`) or the name of the connecting process in the name.
+- **To find the owner, look at who binds.** For UDP and TCP that is the listener (`LOGIC_CMD`: Logic listens, the GCS or MITM sends). For ZeroMQ, `PUB` and `ROUTER` bind and `SUB` and `DEALER` connect (see `simulator/helpers/connections/zeromq.py`), so on a publish port the owner is the sender (`LOGIC_RID`: Logic publishes, the Oracle subscribes).
+- **A range of ports ends in `_WINDOW`** (`GCS_TELEM_WINDOW + k + offset`, one port per GCS watching the vehicle).
+- **`SitlPort` is the exception**: those ports are opened by ArduPilot itself and keep ArduPilot's own names (`SIM_OUT`, `SIM_IN`, `RCIN`, ...). Do not rename them.
+- **One name per port.** When renaming, update every use in the repo (code, comments, `docs/context/`, notebooks, slides) and leave no alias behind.
+- **Code goes first.** Docs, diagrams and the slides in `docs/*.pptx` label links with the exact constant name from `config.py`. Never invent a descriptive label for a link. The one shorthand allowed on slides is `GCS_TELEM`, and only with a note defining it as `GCS_TELEM_WINDOW + k`.
 
 ### Key Classes
 

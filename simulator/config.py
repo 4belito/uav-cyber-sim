@@ -45,8 +45,15 @@ class VehPort(IntEnum):
     The whole set is one contiguous run no wider than the stride, so a vehicle's
     ports are exactly its own block and can never reach into the next one's.
 
-    All components except QGC connect to UAVLogic; QGC connects directly to
-    ArduPilot (SITL).
+    Naming: `<OWNER>_<CONTENT>` — the process that opens (binds) the port, then
+    what it carries. Owners: `ARP` (ArduPilot SITL), `LOGIC`, `ORC` (Oracle),
+    `GCS`, `MITM`, `QGC`. The owner is the listener, except on the ZMQ publish
+    ports (`LOGIC_ADSB`, `LOGIC_RID`, `ORC_RID`), where the publisher binds and
+    sends. `SimPort` and `GCS_TELEM_WINDOW` follow the same rule.
+
+    Logic is the hub: it holds the MAVLink link to ArduPilot's master port, and
+    the GCS, the Oracle and the ADS-B injector all connect to Logic. QGC and
+    Gazebo connect directly to ArduPilot (SITL).
 
     SITL also listens on `base_port + N` for each serial it leaves as TCP
     (`_serial_path[]` in `AP_HAL_SITL/SITL_State.h`), so the block is shared
@@ -56,13 +63,13 @@ class VehPort(IntEnum):
 
     ```text
     slot | ours                  | SITL serial (TCP)
-     +0  | ARP           tcp     | SERIAL0
-     +1  | ADSB/zmq      tcp     | -
-     +2  | ARP2          tcp     | SERIAL1
-     +3  | ARP3          tcp     | SERIAL2
-     +4  | RID_UP/zmq    tcp     | -
-     +5  | RID_DOWN/zmq  tcp     | SERIAL5 -> freed by --serial5=uart:
-     +6  | GCS_CMD       udp     | SERIAL6
+     +0  | ARP_SERIAL0   tcp     | SERIAL0
+     +1  | LOGIC_ADSB/zmq tcp    | -
+     +2  | ARP_SERIAL1   tcp     | SERIAL1
+     +3  | ARP_SERIAL2   tcp     | SERIAL2
+     +4  | LOGIC_RID/zmq tcp     | -
+     +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=uart:
+     +6  | LOGIC_CMD     udp     | SERIAL6
      +7  | MITM_TELEM    udp     | SERIAL7
      +8  | MITM_CMD      udp     | SERIAL8
      +9  | (spare)               | -
@@ -72,13 +79,13 @@ class VehPort(IntEnum):
     +6/+7/+8 to a TCP transport, would collide with SITL.
     """
 
-    ARP = 5760  # ArduPilot master port (TCP: PROXY->ARP)
-    ADSB = 5761  # ORC -> ADSB injector
-    ARP2 = 5762  # ArduPilot SERIAL1 (TCP: auto-opened by SITL)
-    ARP3 = 5763  # ArduPilot SERIAL2 (TCP: auto-opened by SITL)
-    RID_UP = 5764  # Remote ID (LOGIC->ORC)
-    RID_DOWN = 5765  # Remote ID (ORC->LOGIC)
-    GCS_CMD = 5766  # GCS command channel (UDP: any GCS->LOGIC)
+    ARP_SERIAL0 = 5760  # ArduPilot master port (TCP: LOGIC<->ARP)
+    LOGIC_ADSB = 5761  # ADS-B beacons (ZMQ PUB: LOGIC->ADSB injector)
+    ARP_SERIAL1 = 5762  # ArduPilot SERIAL1 (TCP: auto-opened by SITL)
+    ARP_SERIAL2 = 5763  # ArduPilot SERIAL2 (TCP: auto-opened by SITL)
+    LOGIC_RID = 5764  # Remote ID uplink (ZMQ PUB: LOGIC->ORC)
+    ORC_RID = 5765  # Remote ID downlink (ZMQ PUB: ORC->LOGIC)
+    LOGIC_CMD = 5766  # Command listener (UDP: owner GCS or MITM->LOGIC)
     MITM_TELEM = 5767  # MITM telemetry listener (UDP: LOGIC->MITM->GCS)
     MITM_CMD = 5768  # MITM command listener (UDP: GCS->MITM->LOGIC)
 
@@ -132,7 +139,7 @@ class SimPort(IntEnum):
     search excludes the vehicle blocks explicitly.
     """
 
-    QGC = 14550  # QGroundControl UDP telemetry DEFAULT port (UDP: SITL->QGC)
+    QGC_TELEM = 14550  # QGroundControl's default UDP port (UDP: SITL->QGC)
     ORC_DONE = 14560  # ZMQ ROUTER/DEALER (->ORC)
 
 

@@ -81,7 +81,7 @@ class MITMContext:
     it acted on by name instead of by position.
 
     `port_offset` is the victim vehicle's per-UAV port offset, letting a
-    strategy locate the victim's ZMQ feeds (e.g. its `RID_DOWN` Remote ID
+    strategy locate the victim's ZMQ feeds (e.g. its `ORC_RID` Remote ID
     stream, which `HijackPursuitStrategy` eavesdrops via `RIDSniffer`).
     """
 

@@ -114,7 +114,7 @@ class Logic(ManagedProcess):
         """Open the MAVLink connections used by this vehicle's runtime."""
         config = self.config
         self._ap_conn = create_tcp_conn(
-            base_port=VehPort.ARP,
+            base_port=VehPort.ARP_SERIAL0,
             offset=self._veh_port_offset,
             role="client",
             src_sysid=connection_id(self.sysid),
@@ -150,7 +150,7 @@ class Logic(ManagedProcess):
         )
 
         self._gcs_cmd_conn = create_udp_conn(
-            base_port=VehPort.GCS_CMD,
+            base_port=VehPort.LOGIC_CMD,
             offset=self._veh_port_offset,
             mode="receiver",
             src_sysid=connection_id(self.sysid),

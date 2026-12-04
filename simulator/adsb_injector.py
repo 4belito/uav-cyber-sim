@@ -3,7 +3,8 @@
 ADS-B Injector for ArduPilot SITL (device adapter).
 
 This module behaves like a real ADS-B receiver:
-- subscribes to ADSBBeacon objects from Oracle (ZMQ)
+- subscribes to ADSBBeacon objects published by the vehicle's Logic process
+  (ZMQ, `VehPort.LOGIC_ADSB`), which builds them from received Remote IDs
 - converts them to MAVLink ADSB_VEHICLE messages
 - injects them into ArduPilot via a serial port
 
@@ -57,12 +58,12 @@ class ADSBInjector(ManagedProcess):
         self.conn: MAVConnection | None = None
         self.mav = None
 
-        # ZMQ (Oracle -> injector)
+        # ZMQ (Logic -> injector)
         self.ctx = zmq.Context()
         self.sub = create_zmq_socket(
             self.ctx,
             zmq.SUB,
-            VehPort.ADSB,
+            VehPort.LOGIC_ADSB,
             port_offset,
         )
 
@@ -81,7 +82,7 @@ class ADSBInjector(ManagedProcess):
         logging.debug("[ADSB] Connected")
 
     def run(self) -> None:
-        """Forward Oracle beacons to ArduPilot until asked to stop."""
+        """Forward Logic's beacons to ArduPilot until asked to stop."""
         self.connect()
         last_heartbeat = 0.0
         while not self.stopping:
@@ -146,7 +147,7 @@ class ADSBInjector(ManagedProcess):
 
 def main() -> None:
     """Run the ADS-B injector."""
-    parser = argparse.ArgumentParser(description="ADS-B injector (Oracle-fed)")
+    parser = argparse.ArgumentParser(description="ADS-B injector (Logic-fed)")
     parser.add_argument(
         "--sysid",
         type=int,
@@ -163,7 +164,7 @@ def main() -> None:
         "--port-offset",
         type=int,
         required=True,
-        help="Port offset used for ZMQ ADSB_DOWN socket",
+        help="Port offset used for the ZMQ LOGIC_ADSB socket",
     )
 
     parser.add_argument(

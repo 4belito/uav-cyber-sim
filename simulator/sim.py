@@ -53,8 +53,6 @@ if TYPE_CHECKING:
     from simulator.oracle import Oracle
     from simulator.visualizer import Visualizer
 
-# TODO: remove hard-coded ArduCopter and add it to SimVehicle as firmware
-
 
 class Simulator(Generic[VehT]):
     """
@@ -70,13 +68,13 @@ class Simulator(Generic[VehT]):
     # probes one port per base), plus SitlPort — SITL binds those itself, so the
     # block isn't really free unless they are.
     veh_base_ports: ClassVar[list[int]] = [
-        VehPort.ARP,
-        VehPort.ADSB,
-        VehPort.ARP2,
-        VehPort.ARP3,
-        VehPort.RID_UP,
-        VehPort.RID_DOWN,
-        VehPort.GCS_CMD,
+        VehPort.ARP_SERIAL0,
+        VehPort.LOGIC_ADSB,
+        VehPort.ARP_SERIAL1,
+        VehPort.ARP_SERIAL2,
+        VehPort.LOGIC_RID,
+        VehPort.ORC_RID,
+        VehPort.LOGIC_CMD,
         VehPort.MITM_TELEM,
         VehPort.MITM_CMD,
         *range(GCS_TELEM_WINDOW, GCS_TELEM_WINDOW + SITL_INSTANCE_STRIDE),
@@ -137,9 +135,12 @@ class Simulator(Generic[VehT]):
         """
         self._prepare_run()
         self.orc_port_offset = self._find_port_offsets(
-            [SimPort.ORC_DONE], 1, {int(SimPort.QGC)}
+            [SimPort.ORC_DONE], 1, {int(SimPort.QGC_TELEM)}
         )[0]
-        sim_ports = {int(SimPort.QGC), SimPort.ORC_DONE + self.orc_port_offset}
+        sim_ports = {
+            int(SimPort.QGC_TELEM),
+            SimPort.ORC_DONE + self.orc_port_offset,
+        }
         self._sync_visualizer()
         port_offsets = self._find_port_offsets(
             self.veh_base_ports, len(self.oracle.vehicles), sim_ports
@@ -200,7 +201,7 @@ class Simulator(Generic[VehT]):
             self.visualizer.add_vehicle(veh)
 
     def _launch_gcses(self):
-        """Launch each GCS process and create an Oracle instance."""
+        """Launch each GCS process; a GCS then spawns the vehicles it owns."""
         for gcs_name, gcs in self.oracle.gcss.items():
             terminals = self.terminals if gcs.terminals is None else gcs.terminals
             suppress = self.suppress if gcs.suppress is None else gcs.suppress
@@ -518,7 +519,7 @@ class Simulator(Generic[VehT]):
             "--sysid",
             str(connection_id(sysid)),
             "--base-port",
-            str(VehPort.ARP + port_offset),
+            str(VehPort.ARP_SERIAL0 + port_offset),
             "--slave 0",
             "--sim-address=127.0.0.1",
             "--home",

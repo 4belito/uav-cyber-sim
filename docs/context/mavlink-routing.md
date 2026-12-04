@@ -6,15 +6,19 @@ Ports are split into two enums so the two kinds never interleave.
 
 ### `VehPort` — per-vehicle (`base + the vehicle's offset`)
 
+Names follow `<OWNER>_<CONTENT>`: the process that opens (binds) the port, then
+what it carries. The owner is the listener, except on the ZMQ publish ports
+(`LOGIC_ADSB`, `LOGIC_RID`, `ORC_RID`), where the publisher binds and sends.
+
 | Constant | Value | Description |
 |---|---|---|
-| `VehPort.ARP` | `5760 + offset` | ArduPilot SITL TCP port (Logic ↔ SITL) |
-| `VehPort.ADSB` | `5761 + offset` | ADSB injector (Oracle → injector) |
-| `VehPort.ARP2` | `5762 + offset` | ArduPilot SERIAL1 (TCP, auto-opened by SITL) |
-| `VehPort.ARP3` | `5763 + offset` | ArduPilot SERIAL2 (TCP, auto-opened by SITL) |
-| `VehPort.RID_UP` | `5764 + offset` | Remote ID Logic → Oracle |
-| `VehPort.RID_DOWN` | `5765 + offset` | Remote ID Oracle → Logic |
-| `VehPort.GCS_CMD` | `5766 + offset` | Command channel: any GCS → Logic (UDP) |
+| `VehPort.ARP_SERIAL0` | `5760 + offset` | ArduPilot SITL TCP port (Logic ↔ SITL) |
+| `VehPort.LOGIC_ADSB` | `5761 + offset` | ADS-B beacons, ZMQ PUB (Logic → ADS-B injector) |
+| `VehPort.ARP_SERIAL1` | `5762 + offset` | ArduPilot SERIAL1 (TCP, auto-opened by SITL) |
+| `VehPort.ARP_SERIAL2` | `5763 + offset` | ArduPilot SERIAL2 (TCP, auto-opened by SITL) |
+| `VehPort.LOGIC_RID` | `5764 + offset` | Remote ID, ZMQ PUB (Logic → Oracle) |
+| `VehPort.ORC_RID` | `5765 + offset` | Remote ID, ZMQ PUB (Oracle → Logic) |
+| `VehPort.LOGIC_CMD` | `5766 + offset` | Command listener: owner GCS or MITM → Logic (UDP) |
 | `VehPort.MITM_TELEM` | `5767 + offset` | MITM telemetry listener — only when MITM enabled |
 | `VehPort.MITM_CMD` | `5768 + offset` | MITM command listener — only when MITM enabled |
 | *(spare)* | `5769 + offset` | Unused slot in the vehicle's block |
@@ -34,13 +38,13 @@ bind and a TCP listen on the same number do not conflict.
 
 ```text
 slot | ours                  | SITL serial (TCP)
- +0  | ARP           tcp     | SERIAL0
- +1  | ADSB/zmq      tcp     | -
- +2  | ARP2          tcp     | SERIAL1
- +3  | ARP3          tcp     | SERIAL2
- +4  | RID_UP/zmq    tcp     | -
- +5  | RID_DOWN/zmq  tcp     | SERIAL5 -> freed by our --serial5=uart:
- +6  | GCS_CMD       udp     | SERIAL6
+ +0  | ARP_SERIAL0   tcp     | SERIAL0
+ +1  | LOGIC_ADSB/zmq tcp    | -
+ +2  | ARP_SERIAL1   tcp     | SERIAL1
+ +3  | ARP_SERIAL2   tcp     | SERIAL2
+ +4  | LOGIC_RID/zmq tcp     | -
+ +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by our --serial5=uart:
+ +6  | LOGIC_CMD     udp     | SERIAL6
  +7  | MITM_TELEM    udp     | SERIAL7
  +8  | MITM_CMD      udp     | SERIAL8
  +9  | (spare)               | -
@@ -74,7 +78,7 @@ vehicle takes several ports here — one per GCS monitoring it.
 
 | Constant | Value | Description |
 |---|---|---|
-| `SimPort.QGC` | `14550` | QGroundControl UDP port — **fixed**, set by QGC itself |
+| `SimPort.QGC_TELEM` | `14550` | QGroundControl UDP port — **fixed**, set by QGC itself |
 | `SimPort.ORC_DONE` | `14560` | ZMQ ROUTER/DEALER for the Oracle done signal |
 
 > Offsets are multiples of `SITL_INSTANCE_STRIDE` (10), so a vehicle's window is
@@ -119,14 +123,14 @@ receives. Forwarded types: `HEARTBEAT`, `GLOBAL_POSITION_INT`, `MISSION_CURRENT`
 
 ### Command path (GCS → SITL)
 
-The GCS creates a UDP sender on `VehPort.GCS_CMD` (5766 + offset). Logic creates a
+The owner GCS creates a UDP sender on `VehPort.LOGIC_CMD` (5766 + offset). Logic creates a
 matching UDP receiver and runs a `GCSCommandForwarder` thread
 (`simulator/runtime/vehicle/gcs_cmd_forwarder.py`) that forwards whitelisted commands
 from the GCS to ArduPilot on `ap_conn`. Whitelisted types: `MISSION_COUNT`,
 `MISSION_ITEM_INT`, `MISSION_ITEM`, `MISSION_REQUEST_LIST`, `MISSION_CLEAR_ALL`,
 `MISSION_ACK`, `COMMAND_LONG`, `COMMAND_INT`, `SET_MODE`.
 
-> **Note:** `GCS_CMD` is **not** a heartbeat channel. Logic opens the receiver with
+> **Note:** `LOGIC_CMD` is **not** a heartbeat channel. Logic opens the receiver with
 > `wait_hb=False` so it doesn't block waiting for a heartbeat that will never arrive.
 
 ### QGC path (SITL → QGC, direct)
@@ -174,7 +178,7 @@ A UDP port has a single binder, so the vehicle's GCSs cannot share one:
   the fan-out (`--telem-ports`, one `telem-ack` backflow relay per GCS).
 
 The **command** direction needs no fan-out: every GCS sends to the one
-`GCS_CMD + veh_offset` (or `MITM_CMD`) receiver.
+`LOGIC_CMD + veh_offset` (or `MITM_CMD`) receiver.
 
 ### Mission completion
 
@@ -228,12 +232,12 @@ GCS and the vehicle's Logic. Enabled via `vehicle.mitm = InterventionStrategy(..
   are bound before Logic/GCS start sending) and tracked in
   `processes[SimProcess.MITM]`, so existing cleanup terminates it.
 - **Only the two senders are retargeted** — Logic's telemetry sender → `MITM_TELEM`,
-  GCS's command sender → `MITM_CMD`. The receivers (telemetry `20000+k`, `GCS_CMD` 5766)
+  GCS's command sender → `MITM_CMD`. The receivers (telemetry `20000+k`, `LOGIC_CMD` 5766)
   are unchanged, so the endpoints are otherwise unaware of the interposition.
 
 ```
 telemetry:  Logic --MITM_TELEM(5767)--> [MITM] --telem(20000+k)--> GCS
-commands:   GCS   --MITM_CMD(5768)-->   [MITM] --GCS_CMD(5766)--> Logic
+commands:   GCS   --MITM_CMD(5768)-->   [MITM] --LOGIC_CMD(5766)--> Logic
 ```
 
 **Each link is proxied bidirectionally.** The telemetry channel is not purely

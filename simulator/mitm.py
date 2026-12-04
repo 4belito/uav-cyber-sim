@@ -2,8 +2,8 @@
 Man-in-the-middle proxy interposed on a vehicle's GCS<->Logic MAVLink links.
 
 ```text
-telemetry (downlink primary):  Logic --MITM_TELEM--> [MITM] --GCS--> GCS
-commands  (uplink primary):    GCS   --MITM_CMD-->   [MITM] --GCS_CMD--> Logic
+telemetry (downlink primary):  Logic --MITM_TELEM--> [MITM] --GCS_TELEM_WINDOW--> GCS
+commands  (uplink primary):    GCS   --MITM_CMD-->   [MITM] --LOGIC_CMD--> Logic
 ```
 
 Each link is proxied **bidirectionally** so request/ack handshakes (e.g. the
@@ -13,7 +13,7 @@ a :class:`~simulator.runtime.mitm.strategies.MITMStrategy` may inspect, modify,
 or drop messages on the two primary directions.
 
 The MITM listens on per-vehicle ``MITM_TELEM`` / ``MITM_CMD`` ports while the GCS
-and Logic keep their original receivers (the GCS telemetry window / ``GCS_CMD``).
+and Logic keep their original receivers (``GCS_TELEM_WINDOW`` / ``LOGIC_CMD``).
 Only the two
 *senders* (Logic telemetry, GCS commands) are retargeted at the MITM, so the
 endpoints are otherwise unaware of the interposition.
@@ -168,7 +168,7 @@ class MITMProxy(ManagedProcess):
         )
         # Logic-facing: sends commands to Logic, receives replies from Logic.
         self.logic_cmd = create_udp_conn(
-            base_port=VehPort.GCS_CMD,
+            base_port=VehPort.LOGIC_CMD,
             offset=port_offset,
             mode="sender",
             src_sysid=255,

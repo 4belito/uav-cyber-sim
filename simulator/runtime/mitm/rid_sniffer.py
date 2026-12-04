@@ -2,7 +2,7 @@
 Passive Remote ID eavesdropper for the man-in-the-middle.
 
 The MITM shares the victim vehicle's ``port_offset``, so it can attach its own
-SUB socket to the *same* ``RID_DOWN`` endpoint the victim's logic already
+SUB socket to the *same* ``ORC_RID`` endpoint the victim's logic already
 listens on (the Oracle binds that port as a PUB, so extra subscribers are free).
 This models the attacker overhearing the Remote ID broadcasts the compromised
 drone receives — no cooperation from the Oracle is required.
@@ -30,13 +30,11 @@ if TYPE_CHECKING:
 
 
 class RIDSniffer:
-    """Eavesdrop the victim's ``RID_DOWN`` feed and cache the latest RID per sysid."""
+    """Eavesdrop the victim's ``ORC_RID`` feed and cache the latest RID per sysid."""
 
     def __init__(self, port_offset: int) -> None:
         self._ctx = zmq.Context()
-        self._sock = create_zmq_socket(
-            self._ctx, zmq.SUB, VehPort.RID_DOWN, port_offset
-        )
+        self._sock = create_zmq_socket(self._ctx, zmq.SUB, VehPort.ORC_RID, port_offset)
         self._latest: dict[int, RIDData] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
