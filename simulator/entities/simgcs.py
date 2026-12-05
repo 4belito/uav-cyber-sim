@@ -54,7 +54,7 @@ class SimGCS:
         reception reports, logged to `data/rid_estimates_<name>.jsonl` (read
         back with `rid_estimates`); at most one per GCS;
       - `ObserverGame` — steer owned observers in the Doppler game, after a
-        `DopplerLocalization(start_on_demand=True)`.
+        `DopplerLocalization` (whose UKF the game starts or resets).
       Each spec's `check` validates it against the GCS at launch.
     """
 

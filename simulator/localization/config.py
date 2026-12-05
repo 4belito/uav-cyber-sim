@@ -116,8 +116,10 @@ class DopplerLocalization(LocalizationSpec):
     - `radio` — the channel model (its carrier frequency sets the wavelength).
     - `ukf` — the filter's settings.
     - `start_on_demand` — ignore beacons until a consumer calls
-      `DopplerUKF.start()` (the `ObserverGame` does, at the game start; it
-      requires this). Otherwise the UKF tracks from the first beacon.
+      `DopplerUKF.start()`. Otherwise the UKF tracks from the first beacon. An
+      `ObserverGame` calls `start()` at the game start either way, which resets
+      the tracks: with `False` the estimates before the game are shown (they are
+      inaccurate while the copters hover) but do not affect the game's.
     """
 
     KIND: ClassVar[str] = "doppler_localization"

@@ -71,6 +71,7 @@ class ObserverGameController(Controller):
             self._snapshot,
             holders,
         )
+        self._player.log_plans(game.observer_sysids)
         self._player.warm_up()  # the planner is ready when the game starts
         self._started = False
 
@@ -95,7 +96,9 @@ class ObserverGameController(Controller):
             return
         if not self._started:
             self._started = True
-            self.ukf.start()  # track from the game start, as rid_localization does
+            # Track from the game start, as rid_localization does (also resets a
+            # UKF that ran before the game).
+            self.ukf.start()
             self._player.start()
             logging.info(f"🎲 GCS: observer game started ({self.game.case})")
         step = self._steps[sysid]

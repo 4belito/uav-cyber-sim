@@ -24,7 +24,9 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+from simulator.config import DATA_PATH
 from simulator.helpers.coordinates import ENU, GRA
+from simulator.helpers.logging.data_logger import DataLogger
 from simulator.localization.game.policy import (
     Case,
     GameSettings,
@@ -116,6 +118,7 @@ class GamePlayer(threading.Thread):
         self.holders = list(holders)
         self._stop_event = threading.Event()
         self._warned_unconverged = False
+        self._plan_logs: list[DataLogger] = []
         # "spawn": the host has threads, which `fork` would copy in a broken state.
         ctx = mp.get_context("spawn")
         self._conn, child = ctx.Pipe()
@@ -137,6 +140,19 @@ class GamePlayer(threading.Thread):
         """
         if self._worker.pid is None:
             self._worker.start()
+
+    def log_plans(self, sysids: Sequence[int]) -> None:
+        """
+        Log every plan to `data/game_plans/veh_<sysid>.jsonl`, one file per own vehicle.
+
+        `sysids` are the own vehicles, in the order of `holders`. Each record is
+        the snapshot (`x0`, joint state in world units, and the vehicle's
+        `clock`) and that vehicle's planned path (`t0`, `dt`, `positions`,
+        `velocities`), for comparing planned and flown paths after a run.
+        """
+        self._plan_logs = [
+            DataLogger(path=DATA_PATH / "game_plans", sysid=s) for s in sysids
+        ]
 
     def run(self) -> None:
         """Plan whenever a re-plan is due, until stopped."""
@@ -175,6 +191,20 @@ class GamePlayer(threading.Thread):
             logging.debug(f"🎲 Game planner ({self.side}): {stats}")
         for holder, path, clock in zip(self.holders, paths, clocks, strict=True):
             holder.set(dataclasses.replace(path, t0=clock))
+        for log, path, clock in zip(self._plan_logs, paths, clocks, strict=False):
+            log.write(
+                {
+                    "type": "game_plan",
+                    "side": self.side,
+                    "clock": clock,
+                    "x0": x0.tolist(),
+                    "t0": clock,
+                    "dt": path.dt,
+                    "positions": path.positions.tolist(),
+                    "velocities": path.velocities.tolist(),
+                    "converged": converged,
+                }
+            )
 
     def stop(self) -> None:
         """Stop re-planning (the worker process exits too)."""

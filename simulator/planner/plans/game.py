@@ -97,7 +97,9 @@ class PlaySpoofer(FollowPlan):
     def exec_fn(self) -> None:
         """Start the position stream and the planner thread."""
         super().exec_fn()
-        self._make_player().start()
+        player = self._make_player()
+        player.log_plans([self.sysid])
+        player.start()
         logging.info(f"🎲 Vehicle {self.sysid}: game started ({self.case})")
 
     def check_fn(self) -> bool:

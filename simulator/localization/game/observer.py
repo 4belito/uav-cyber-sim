@@ -1,9 +1,11 @@
 """
 The observers' side of the Doppler game, as a GCS controller (`ObserverGame`).
 
-It depends on a `DopplerLocalization(start_on_demand=True)` added to the same
-GCS before it: the observers chase that UKF's estimate of the spoofer, and the
-game starts the UKF when it starts.
+It depends on a `DopplerLocalization` added to the same GCS before it: the
+observers chase that UKF's estimate of the spoofer, and the game (re)starts the
+UKF when it starts. With `start_on_demand=True` the UKF is idle until then; with
+`False` it also tracks before the game (estimates from hovering copters, whose
+Doppler shifts are ~0, so not accurate) and is reset at the game start.
 """
 
 from __future__ import annotations
@@ -70,7 +72,7 @@ class ObserverGame(ControllerSpec):
         )
 
     def check(self, gcs: SimGCS) -> None:
-        """Own the observers, after a `DopplerLocalization(start_on_demand=True)`."""
+        """Own the observers, after a `DopplerLocalization`."""
         from simulator.localization.config import DopplerLocalization
 
         missing = set(self.observer_sysids) - set(gcs.owned_sysids)
@@ -83,11 +85,6 @@ class ObserverGame(ControllerSpec):
         if not doppler:
             raise ValueError(
                 "ObserverGame needs a DopplerLocalization added to the GCS before it"
-            )
-        if not doppler[0].start_on_demand:
-            raise ValueError(
-                "ObserverGame starts the UKF at the game start: use "
-                "DopplerLocalization(..., start_on_demand=True)"
             )
 
     def involves(self, sysid: int) -> bool:
