@@ -33,6 +33,9 @@ class AutoPlan(Plan):
     - **Timing:** set by the autopilot: each waypoint is reached whenever the
       vehicle gets there, at up to `navigation_speed`.
     - **End:** when the autopilot reaches the last mission item.
+
+    With `plan_not_before_s`, the vehicle stays on the ground until then (the
+    plan's own `not_before_s`, see `Plan`).
     """
 
     def __init__(
@@ -41,8 +44,9 @@ class AutoPlan(Plan):
         mission_path: str,
         firmware: Firmware,
         navigation_speed: float = 5.0,
+        plan_not_before_s: float | None = None,
     ):
-        super().__init__(name=name)
+        super().__init__(name=name, not_before_s=plan_not_before_s)
         self.wps: GRAs
         self.mission_path = mission_path
         item_count = MissionLoader().load(mission_path)
@@ -63,6 +67,7 @@ class AutoPlan(Plan):
                 "mission_path": mission_path,
                 "navigation_speed": navigation_speed,
                 "firmware": firmware,
+                "plan_not_before_s": plan_not_before_s,
             },
         )
 
@@ -78,6 +83,7 @@ class AutoPlan(Plan):
             mission_path=kwargs["mission_path"],
             firmware=kwargs["firmware"],
             navigation_speed=kwargs.get("navigation_speed", 5),
+            plan_not_before_s=kwargs.get("plan_not_before_s"),
         )
 
     @staticmethod
@@ -100,6 +106,7 @@ class AutoPlan(Plan):
         clockwise: bool = True,
         navigation_speed: float = 5.0,
         land: bool = True,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """
         Create a rectangular auto plan from relative waypoints.
@@ -122,6 +129,7 @@ class AutoPlan(Plan):
             navigation_speed=navigation_speed,
             land=land,
             firmware=firmware,
+            plan_not_before_s=plan_not_before_s,
         )
 
     @classmethod
@@ -138,6 +146,7 @@ class AutoPlan(Plan):
         clockwise: bool = True,
         navigation_speed: float = 5.0,
         land: bool = True,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """
         Create a square auto plan from relative waypoints.
@@ -157,6 +166,7 @@ class AutoPlan(Plan):
             navigation_speed=navigation_speed,
             land=land,
             firmware=firmware,
+            plan_not_before_s=plan_not_before_s,
         )
 
     @classmethod
@@ -169,6 +179,7 @@ class AutoPlan(Plan):
         mission_path: str | None = None,
         navigation_speed: float = 5.0,
         land: bool = True,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """
         Create and save a basic mission to file.
@@ -187,6 +198,7 @@ class AutoPlan(Plan):
             mission_path=str(mission_path),
             navigation_speed=navigation_speed,
             firmware=firmware,
+            plan_not_before_s=plan_not_before_s,
         )
         return plan
 
@@ -202,6 +214,7 @@ class AutoPlan(Plan):
         mission_path: str | None = None,
         navigation_speed: float = 5.0,
         land: bool = True,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """
         Create and save a basic mission from relative waypoints to file.
@@ -224,6 +237,7 @@ class AutoPlan(Plan):
             mission_path=str(mission_path),
             navigation_speed=navigation_speed,
             firmware=firmware,
+            plan_not_before_s=plan_not_before_s,
         )
 
         return plan

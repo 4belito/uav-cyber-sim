@@ -15,10 +15,8 @@ from simulator.planner.action import Action
 from simulator.planner.actions import (
     make_arm,
     make_change_nav_speed,
-    make_path,
     make_pre_arm,
     make_set_mode,
-    make_wait_until,
 )
 from simulator.planner.step import Step
 
@@ -45,7 +43,15 @@ class PlanSpec:
 
 
 class Plan(ActionSequence, ABC):
-    """A high-level mission plan composed of sequential vehicle actions."""
+    """
+    A high-level mission plan composed of sequential vehicle actions.
+
+    A plan is an `Action`, so `not_before_s` holds the whole plan: the vehicle
+    stays on the ground, disarmed, until that many sim seconds after launch,
+    then runs every action (use it to start vehicles at different times).
+    Subclasses may expose the same field for one of their own actions, e.g.
+    `fly_not_before_s` for the main FLY action.
+    """
 
     _REGISTRY: ClassVar[dict[str, type[Plan]]] = {}
 
@@ -53,8 +59,9 @@ class Plan(ActionSequence, ABC):
         self,
         name: str,
         emoji: str = "📋",
+        not_before_s: float | None = None,
     ) -> None:
-        super().__init__(name, emoji=emoji)
+        super().__init__(name, emoji=emoji, not_before_s=not_before_s)
         self._spec: PlanSpec | None = None
 
     @classmethod
@@ -137,36 +144,6 @@ class Plan(ActionSequence, ABC):
                 make_change_nav_speed(speed=navigation_speed, firmware=firmware)
             )
         actions.add(make_arm())
-        return actions
-
-    @classmethod
-    def start_at(
-        cls,
-        start: ENU,
-        start_time_s: float,
-        firmware: Firmware,
-        wp_margin: float | None = None,
-        name: str = "START",
-    ) -> ActionSequence:
-        """
-        Fly to `start`, then hold there until `start_time_s` after launch.
-
-        `start_time_s` is sim seconds since the vehicle was first heard
-        (`VehicleState.sim_elapsed_s`). Gives several vehicles a common start:
-        each reaches its own start point, however long that takes, and they all
-        set off at the same `start_time_s`. The position stream stays on while
-        holding, since it drives Remote ID.
-        """
-        actions = ActionSequence(name, emoji="⏱️")
-        actions.add(
-            make_path(
-                wps=[start],
-                wp_margin=wp_margin,
-                stop_asking_pos=False,
-                firmware=firmware,
-            )
-        )
-        actions.add(make_wait_until(start_time_s))
         return actions
 
     @classmethod

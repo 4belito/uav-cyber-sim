@@ -40,10 +40,15 @@ class FakeState:
 
     def __init__(self) -> None:
         self.msgs: dict[str, mavlink.MAVLink_message] = {}
+        self.elapsed_s: float | None = None
 
     def get(self, msg_type: str) -> mavlink.MAVLink_message | None:
         """Return the latest message of `msg_type`, if any."""
         return self.msgs.get(msg_type)
+
+    def sim_elapsed_s(self) -> float | None:
+        """Return the settable launch-relative sim time."""
+        return self.elapsed_s
 
 
 class FakeLogger:

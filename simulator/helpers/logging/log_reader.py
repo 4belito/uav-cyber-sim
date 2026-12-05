@@ -36,7 +36,7 @@ def read_sim_epoch(msgs_dir: Path, sysid: int) -> float | None:
     `VehicleState.sim_elapsed_s` counts from at runtime. Subtract it from the
     vehicle's sim times (e.g. `read_true_track_timed` times, or a
     `RIDEstimate.t` of a beacon it sent) to get "seconds after launch", the time
-    base of `start_time_s`. `None` if the log is missing or has no such record.
+    base of `not_before_s`. `None` if the log is missing or has no such record.
     """
     log_path = msgs_dir / f"veh_{sysid}.jsonl"
     if not log_path.exists():

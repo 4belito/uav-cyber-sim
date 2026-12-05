@@ -8,21 +8,27 @@ import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from fake_link import bind
+from fake_link import ORIGIN, FakeManager, bind
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
 
 from simulator.helpers.connections.mavlink.enums import Cmd, LandState, MsgID
 from simulator.helpers.coordinates import ENU, ENUPose, GRAPose
 from simulator.helpers.math import enu_bearing
+from simulator.planner.action import LATE_TOLERANCE_S, Action
 from simulator.planner.actions.land import Land, PlaneLand
 from simulator.planner.actions.navigation import GoTo, PlaneGoTo, make_path
 from simulator.planner.plans.auto import AutoPlan
 from simulator.planner.plans.guided_waypoint import GuidedWaypointPlan
 from simulator.planner.plans.intervention import InterventionPlan
+from simulator.planner.plans.pursuit import PursuitPlan
+from simulator.planner.plans.trajectory import TrajectoryPlan
+from simulator.planner.step import State, Step
+from simulator.planner.trajectories import LinearTrajectory
 
 if TYPE_CHECKING:
     from simulator.config import Firmware
     from simulator.planner.plan import Plan
+    from simulator.runtime.vehicle.mav_manager import MAVLinkManager
 
 FIRMWARES: tuple[Firmware, ...] = ("ArduCopter", "ArduPlane")
 WPS = [ENU(0, 0, 0), ENU(0, 50, 10), ENU(40, 50, 12), ENU(40, 0, 10), ENU(0, 0, 0)]
@@ -68,7 +74,7 @@ class SpecRoundTripTests(unittest.TestCase):
                                 wps=WPS,
                                 firmware=fw,
                                 land=land,
-                                start_time_s=start,
+                                fly_not_before_s=start,
                                 wp_margin=3.0,
                             )
                         )
@@ -110,6 +116,144 @@ class SpecRoundTripTests(unittest.TestCase):
             InterventionPlan.from_spec(name="i", firmware="ArduCopter")
         with self.assertRaises(ValueError):
             AutoPlan.from_spec(name="a", firmware="ArduCopter")
+
+
+class _Mark(Step):
+    """Step that records whether it was started."""
+
+    def __init__(self) -> None:
+        super().__init__(name="mark")
+        self.started = False
+
+    def exec_fn(self) -> None:
+        self.started = True
+
+    def check_fn(self) -> bool:
+        return True
+
+
+def bound_action(not_before_s: float | None) -> tuple[Action[Step], _Mark, Any]:
+    """Return an action holding one `_Mark` step, bound to a fake link."""
+    manager = FakeManager()
+    action = Action[Step](name="FLY", not_before_s=not_before_s)
+    mark = _Mark()
+    action.add(mark)
+    action.bind(ORIGIN, cast("MAVLinkManager", manager))
+    return action, mark, manager
+
+
+class NotBeforeGateTests(unittest.TestCase):
+    """`Action.not_before_s` holds the action until a launch-relative sim time."""
+
+    def test_waits_then_starts(self) -> None:
+        """No step runs before the time; the position stream is asked once."""
+        action, mark, link = bound_action(30.0)
+        for elapsed in (None, 29.0, 29.9):
+            link.state.elapsed_s = elapsed
+            action.act()
+            self.assertEqual(action.state, State.NOT_STARTED)
+        sent = link.sent()
+        self.assertEqual(len(sent), 1)
+        ask = cast("mavlink.MAVLink_command_long_message", sent[0])
+        self.assertEqual(ask.param1, MsgID.GLOBAL_POSITION_INT)
+        link.state.elapsed_s = 30.0
+        action.act()  # starts
+        action.act()  # runs the step
+        self.assertTrue(mark.started)
+
+    def test_late_gate_warns_and_starts(self) -> None:
+        """Reaching the gate well past its time starts at once, with a warning."""
+        action, mark, link = bound_action(30.0)
+        link.state.elapsed_s = 42.0
+        with self.assertLogs(level="WARNING") as logs:
+            action.act()
+        self.assertIn("12.0 s late", logs.output[0])
+        action.act()
+        self.assertTrue(mark.started)
+
+    def test_on_time_gate_does_not_warn(self) -> None:
+        """Waiting at the gate, or reaching it within the tolerance, is quiet."""
+        for elapsed in (10.0, 30.0 + LATE_TOLERANCE_S):
+            with self.subTest(elapsed=elapsed):
+                action, _, link = bound_action(30.0)
+                link.state.elapsed_s = elapsed
+                with self.assertNoLogs(level="WARNING"):
+                    action.act()
+
+    def test_none_does_not_gate(self) -> None:
+        """Without a time the action starts at once and sends nothing."""
+        action, mark, link = bound_action(None)
+        action.act()
+        action.act()
+        self.assertTrue(mark.started)
+        self.assertEqual(link.sent(), [])
+
+
+class PlanNotBeforeTests(unittest.TestCase):
+    """`plan_not_before_s` holds the whole plan; FLY has its own time."""
+
+    def plans(self, not_before_s: float | None, tmp: str) -> list[Plan]:
+        """One plan of each kind that accepts `plan_not_before_s`."""
+        return [
+            GuidedWaypointPlan(
+                name="g", wps=WPS, firmware="ArduCopter", plan_not_before_s=not_before_s
+            ),
+            AutoPlan.square_traj(
+                side_len=20,
+                alt=10,
+                gra_origin=GRAPose(-35.36, 149.16, 0, 0),
+                relative_home=ENUPose(0, 0, 0, 0),
+                firmware="ArduCopter",
+                mission_path=str(Path(tmp) / "m.waypoints"),
+                plan_not_before_s=not_before_s,
+            ),
+            PursuitPlan(
+                name="p",
+                target_sysid=2,
+                firmware="ArduCopter",
+                plan_not_before_s=not_before_s,
+            ),
+            trajectory_plan(not_before_s=not_before_s),
+        ]
+
+    def test_plan_time_is_a_field_not_a_step(self) -> None:
+        """Same actions with or without it; kept by the spec round-trip."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for plain, timed in zip(
+                self.plans(None, tmp), self.plans(30.0, tmp), strict=True
+            ):
+                with self.subTest(plan=type(timed).__name__):
+                    self.assertIsNone(plain.not_before_s)
+                    self.assertEqual(timed.not_before_s, 30.0)
+                    self.assertEqual(outline(timed), outline(plain))
+                    rebuilt = roundtrip(timed)
+                    self.assertEqual(rebuilt.get_spec(), timed.get_spec())
+                    self.assertEqual(rebuilt.not_before_s, 30.0)
+
+    def test_fly_time_gates_the_main_fly_after_the_first_point(self) -> None:
+        """The last FLY waits; the FLY before it goes to the first point."""
+        guided = GuidedWaypointPlan(
+            name="g", wps=WPS, firmware="ArduCopter", fly_not_before_s=80.0
+        )
+        traj = trajectory_plan()
+        for plan, first in ((guided, WPS[1]), (traj, ENU(0, 0, 10))):
+            with self.subTest(plan=type(plan).__name__):
+                flies = [a for a in plan.steps if a.name == Action.Names.FLY]
+                self.assertEqual(flies[-1].not_before_s, 80.0)
+                self.assertIsNone(flies[-2].not_before_s)
+                self.assertEqual([cast("GoTo", s).wp for s in flies[-2].steps], [first])
+
+
+def trajectory_plan(not_before_s: float | None = None) -> TrajectoryPlan:
+    """Return a straight-line trajectory plan that sets off at t=80 s."""
+    return TrajectoryPlan(
+        name="t",
+        trajectory=LinearTrajectory(ENU(0, 0, 10), ENU(1, 0, 0)),
+        firmware="ArduCopter",
+        fly_not_before_s=80.0,
+        duration_s=30.0,
+        plan_not_before_s=not_before_s,
+    )
 
 
 class LandingTailTests(unittest.TestCase):

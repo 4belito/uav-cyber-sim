@@ -27,9 +27,11 @@ class GuidedWaypointPlan(Plan):
     - **Steering:** Logic sends one waypoint at a time in GUIDED mode, and the
       next once the vehicle is within `wp_margin` of the current one.
     - **Timing:** set by arrival: each waypoint is reached whenever the vehicle
-      gets there, at up to `navigation_speed`. With `start_time_s`, the vehicle
-      first holds at the first waypoint until `start_time_s` sim seconds after
-      launch (`Plan.start_at`), so several vehicles can set off together.
+      gets there, at up to `navigation_speed`. With `fly_not_before_s`, the
+      vehicle flies to the first waypoint and hovers there until that many sim
+      seconds after launch (the main FLY action's `not_before_s`), so several
+      vehicles can set off together. `plan_not_before_s` keeps it on the
+      ground, disarmed, until then (the plan's own `not_before_s`, see `Plan`).
     - **End:** after the last waypoint it lands (`land=True`, the default) or
       holds position.
     """
@@ -46,9 +48,10 @@ class GuidedWaypointPlan(Plan):
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
         land: bool = True,
-        start_time_s: float | None = None,
+        fly_not_before_s: float | None = None,
+        plan_not_before_s: float | None = None,
     ):
-        super().__init__(name=name)
+        super().__init__(name=name, not_before_s=plan_not_before_s)
         # Skip home (first) and last WP for navigation — matches AutoPlan's
         # save_basic_mission which uses wps[1:-1] for nav waypoints.
         nav_wps = wps[1:-1] if len(wps) > 2 else wps
@@ -63,12 +66,24 @@ class GuidedWaypointPlan(Plan):
                 land_bearing=land_bearing,
             )
         )
-        if start_time_s is not None:
-            self.extend(
-                Plan.start_at(nav_wps[0], start_time_s, firmware, wp_margin=wp_margin)
+        if fly_not_before_s is not None:
+            self.add(
+                make_path(
+                    wps=[nav_wps[0]],
+                    wp_margin=wp_margin,
+                    stop_asking_pos=False,
+                    firmware=firmware,
+                )
             )
             nav_wps = nav_wps[1:]
-        self.add(make_path(wps=nav_wps, wp_margin=wp_margin, firmware=firmware))
+        self.add(
+            make_path(
+                wps=nav_wps,
+                wp_margin=wp_margin,
+                firmware=firmware,
+                not_before_s=fly_not_before_s,
+            )
+        )
         if land:
             self.add(
                 make_land_at(
@@ -95,7 +110,8 @@ class GuidedWaypointPlan(Plan):
                 "autoland_wp_dist": autoland_wp_dist,
                 "land": land,
                 "firmware": firmware,
-                "start_time_s": start_time_s,
+                "fly_not_before_s": fly_not_before_s,
+                "plan_not_before_s": plan_not_before_s,
             },
         )
 
@@ -119,7 +135,8 @@ class GuidedWaypointPlan(Plan):
             autoland_wp_dist=kwargs.get("autoland_wp_dist"),
             land=kwargs.get("land", True),
             firmware=kwargs["firmware"],
-            start_time_s=kwargs.get("start_time_s"),
+            fly_not_before_s=kwargs.get("fly_not_before_s"),
+            plan_not_before_s=kwargs.get("plan_not_before_s"),
         )
 
     @classmethod
@@ -139,6 +156,7 @@ class GuidedWaypointPlan(Plan):
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
         land: bool = True,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """Create a rectangular guided plan."""
         rel_wps = Plan.create_rectangle_path(
@@ -156,6 +174,7 @@ class GuidedWaypointPlan(Plan):
             autoland_alt=autoland_alt,
             autoland_wp_dist=autoland_wp_dist,
             land=land,
+            plan_not_before_s=plan_not_before_s,
         )
 
     @classmethod
@@ -172,7 +191,8 @@ class GuidedWaypointPlan(Plan):
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
         land: bool = True,
-        start_time_s: float | None = None,
+        fly_not_before_s: float | None = None,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """Create GuidedWaypointPlan from relative path."""
         if enu_origin is None:
@@ -190,7 +210,8 @@ class GuidedWaypointPlan(Plan):
             autoland_wp_dist=autoland_wp_dist,
             land=land,
             firmware=firmware,
-            start_time_s=start_time_s,
+            fly_not_before_s=fly_not_before_s,
+            plan_not_before_s=plan_not_before_s,
         )
 
     @classmethod
@@ -209,6 +230,7 @@ class GuidedWaypointPlan(Plan):
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
         land: bool = True,
+        plan_not_before_s: float | None = None,
     ) -> Self:
         """Create a square guided plan."""
         return cls.rectangle_traj(
@@ -226,4 +248,5 @@ class GuidedWaypointPlan(Plan):
             autoland_wp_dist=autoland_wp_dist,
             land=land,
             firmware=firmware,
+            plan_not_before_s=plan_not_before_s,
         )

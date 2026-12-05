@@ -118,7 +118,7 @@ class MAVLinkManager(threading.Thread):
         Log the launch epoch once, as soon as the state has set it.
 
         One `sim_epoch` record: the sim clock that `sim_elapsed_s` (and so every
-        launch-relative time, e.g. `start_time_s`) counts from. Analysis reads it
+        launch-relative time, e.g. `not_before_s`) counts from. Analysis reads it
         back with `log_reader.read_sim_epoch` instead of re-deriving it.
         """
         epoch = self.state.sim_epoch_s()

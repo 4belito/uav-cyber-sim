@@ -90,9 +90,9 @@ class ObserverGameController(Controller):
         self._cmds[sysid].feed(msg)
 
     def tick(self, sysid: int) -> None:
-        """Advance this observer's control: start at `start_time_s`, then follow."""
+        """Advance this observer's control: start at `fly_not_before_s`, then follow."""
         elapsed = self._cmds[sysid].state.sim_elapsed_s()
-        if elapsed is None or elapsed < self.game.start_time_s:
+        if elapsed is None or elapsed < self.game.fly_not_before_s:
             return
         if not self._started:
             self._started = True

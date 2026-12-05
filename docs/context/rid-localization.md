@@ -55,7 +55,7 @@ Oracle's ground truth through a reception.
 | Localizer | `simulator/localization/localizer.py`, `estimate.py`, `rssi.py`, `metrics.py` | `RIDLocalizer(estimator)` (grouping, expiry, JSONL); `Reception`, `BeaconEstimator` protocol, `RIDEstimate` (scalar `std_m` and optional position covariance; `read_rid_estimates`); `RSSIMultilateration` (+ `multilaterate`, port of `RangeMultilateration`); `localization_metrics`. All re-exported from `simulator.localization`. |
 | Doppler UKF | `simulator/localization/doppler.py` | `DopplerUKF` (a `BeaconEstimator`, one filter per transmitter; `latest()`, `start()`), `UKFSettings`. Port of `differential_game/ukf_doppler.py` (matches to ~1e-9). |
 | GCS hook | `simulator/localization/controller.py` | `LocalizationController.feed`: routes `GLOBAL_POSITION_INT` + `RID_RECEPTION` from every monitored vehicle. |
-| Flight paths | `simulator/planner/trajectories.py`, `planner/plans/trajectory.py` | `CircularTrajectory` / `LinearTrajectory` (same parameters as the YAML `trajectory` blocks). `TrajectoryPlan`: `Plan.start_at` (fly to the start point and hold until `start_time_s`), then `make_follow_trajectory`. `Plan.start_at` is the shared building block; `GuidedWaypointPlan(start_time_s=...)` uses it too. |
+| Flight paths | `simulator/planner/trajectories.py`, `planner/plans/trajectory.py` | `CircularTrajectory` / `LinearTrajectory` (same parameters as the YAML `trajectory` blocks). `TrajectoryPlan`: fly to the start point, then `make_follow_trajectory(..., not_before_s=fly_not_before_s)`, which hovers there until that time. The hold is the FLY action's `not_before_s` (`Action`); `GuidedWaypointPlan(fly_not_before_s=...)` and `GamePlan` use it the same way. |
 | Path following | `simulator/planner/actions/navigation.py` | `FollowTrajectory`: sends `p(t)` plus a velocity feed-forward. It subclasses `PeriodicTargetStep`, the shared loop that re-sends a moving target; `PursueStep` (pursuit plan) uses the same base. |
 | Timed truth | `simulator/helpers/logging/log_reader.py` | `read_true_track_timed`: true track plus boot time, on the same clock as `RIDEstimate.t`. |
 
@@ -114,7 +114,7 @@ consumers; estimates without covariance use the legacy isotropic fallback.
   `time_boot_ms` from Gazebo's simulation time, which can be huge: about
   123,000 s was seen in one run, the same for every vehicle. Use
   `VehicleState.sim_time_s` only for durations. Launch-relative times
-  (`start_time_s`, `WaitUntil`) use `sim_elapsed_s`, which counts from the first
+  (`not_before_s`, `WaitUntil`) use `sim_elapsed_s`, which counts from the first
   clock-carrying message (`VehicleState.sim_epoch_s`). `MAVLinkManager` logs
   that epoch once as a `sim_epoch` record, and analysis reads it back with
   `log_reader.read_sim_epoch`. Before this

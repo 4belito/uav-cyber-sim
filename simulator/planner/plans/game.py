@@ -1,10 +1,11 @@
 """
 Game plan: a vehicle's part in the Doppler localization game.
 
-Both sides climb to their start point and hold until the common start time
-(`Plan.start_at`) — or, with a `start_velocity`, hold at a run-up point and
-speed up to cross the start point at that velocity right at the start time, as
-in `rid_localization`, where the game begins with everyone moving. Then:
+Both sides climb to their start point and hover until the common game start
+(`fly_not_before_s`, the next FLY action's `not_before_s`) — or, with a
+`start_velocity`, hover at a run-up point and speed up to cross the start point
+at that velocity right at the game start, as in `rid_localization`, where the
+game begins with everyone moving. Then:
 
 - **spoofer** — plays its own policy: a `GamePlayer` thread re-plans from its
   true state and the observers' Remote ID beacons (`bind_rid_getter`, the same
@@ -32,6 +33,7 @@ from simulator.localization.game.policy import Case, GameSettings, Side
 from simulator.planner.action import Action
 from simulator.planner.actions import (
     make_follow_trajectory,
+    make_path,
     make_takeoff,
     make_wait_until,
 )
@@ -135,18 +137,22 @@ class GamePlan(Plan):
     - `side` — `"spoofer"` plays its own policy; `"observers"` holds while the
       GCS steers it.
     - `case` — which of the four cases is played (`Case` value).
-    - `start` — start point (ENU), reached before `start_time_s` (sim seconds
-      after launch); the game then lasts `duration_s`.
+    - `start` — start point (ENU), reached before `fly_not_before_s` (sim seconds
+      after launch, the game start); the game then lasts `duration_s`.
     - `observer_sysids` — the observers, in the order the game state stacks them.
     - `settings` — `GameSettings` (only the spoofer plans; observers ignore it).
     - `navigation_speed` — WPNAV speed; defaults to the game's speed limit + 2 m/s.
     - `start_velocity` — velocity (ENU, m/s) at `start` when the game begins, as
       in `rid_localization`, where every vehicle is already moving. The vehicle
       holds at a run-up point behind `start`, sets off `run_up_s(...)` early and
-      speeds up at `run_up_accel_mps2` to cross `start` at `start_time_s` with
+      speeds up at `run_up_accel_mps2` to cross `start` at `fly_not_before_s` with
       this velocity. `None` (or zero): start from a hover. A hovering start is
       blind for the Doppler UKF (every shift ~0), which can lock it onto a wrong
       position before anyone moves.
+    - `plan_not_before_s` — stay on the ground until then (the plan's own
+      `not_before_s`, see `Plan`). Leave time to take off and reach the hover
+      point before the game start (or the run-up's set-off), or the vehicle
+      sets off late (a warning is logged).
 
     Copter only.
     """
@@ -158,7 +164,7 @@ class GamePlan(Plan):
         case: Case,
         start: ENU,
         firmware: Firmware,
-        start_time_s: float,
+        fly_not_before_s: float,
         duration_s: float,
         observer_sysids: list[int],
         settings: GameSettings | None = None,
@@ -166,37 +172,53 @@ class GamePlan(Plan):
         takeoff_alt: float = 5.0,
         start_velocity: ENU | None = None,
         run_up_accel_mps2: float = 1.0,
+        plan_not_before_s: float | None = None,
     ) -> None:
         if firmware != "ArduCopter":
             raise ValueError("GamePlan supports ArduCopter only")
-        super().__init__(name=name)
+        run_up = run_up_s(start_velocity, run_up_accel_mps2)
+        run_up_traj = (
+            RunUpTrajectory(start, start_velocity, run_up)
+            if start_velocity is not None and run_up > 0.0
+            else None
+        )
+        # The first FLY after the hover point: the run-up, or the game itself.
+        set_off_s = fly_not_before_s - run_up
+        super().__init__(name=name, not_before_s=plan_not_before_s)
         settings = settings or GameSettings()
         p = settings.params
         speed_max = max(p.observer_speed_max, p.spoofer_speed_max) * settings.scale
         nav_speed = navigation_speed or max(5.0, speed_max + 2.0)
         self.extend(Plan.arm(firmware=firmware, navigation_speed=nav_speed))
         self.add(make_takeoff(altitude=takeoff_alt, firmware=firmware))
-        run_up = run_up_s(start_velocity, run_up_accel_mps2)
-        if start_velocity is None or run_up == 0.0:
-            self.extend(Plan.start_at(start, start_time_s, firmware, wp_margin=1.0))
-        else:
-            trajectory = RunUpTrajectory(start, start_velocity, run_up)
-            self.extend(
-                Plan.start_at(
-                    trajectory.start, start_time_s - run_up, firmware, wp_margin=1.0
-                )
+        hover_point = start if run_up_traj is None else run_up_traj.start
+        self.add(
+            make_path(
+                wps=[hover_point],
+                wp_margin=1.0,
+                stop_asking_pos=False,
+                firmware=firmware,
             )
-            self.add(make_follow_trajectory(trajectory, run_up))
+        )
+        if run_up_traj is not None:
+            self.add(
+                make_follow_trajectory(run_up_traj, run_up, not_before_s=set_off_s)
+            )
         self._play: PlaySpoofer | None = None
         if side == "spoofer":
             self._play = PlaySpoofer(case, observer_sysids, settings, duration_s)
             fly: Action[Step] = Action(
-                name=Action.Names.FLY, emoji=Action.Names.FLY.emoji
+                name=Action.Names.FLY,
+                emoji=Action.Names.FLY.emoji,
+                # Without a run-up the game itself leaves the hover point.
+                not_before_s=None if run_up_traj is not None else fly_not_before_s,
             )
             fly.add(self._play)
             self.add(fly)
         else:
-            self.add(make_wait_until(start_time_s + duration_s))
+            # Hover (at the start point, or after the run-up) until the game
+            # ends; the GCS steers the observers meanwhile.
+            self.add(make_wait_until(fly_not_before_s + duration_s))
 
         self._spec = PlanSpec(
             plan_class="GamePlan",
@@ -206,7 +228,7 @@ class GamePlan(Plan):
                 "case": case.value,
                 "start": list(start),
                 "firmware": firmware,
-                "start_time_s": start_time_s,
+                "fly_not_before_s": fly_not_before_s,
                 "duration_s": duration_s,
                 "observer_sysids": observer_sysids,
                 "settings": settings.to_dict(),
@@ -216,6 +238,7 @@ class GamePlan(Plan):
                     list(start_velocity) if start_velocity is not None else None
                 ),
                 "run_up_accel_mps2": run_up_accel_mps2,
+                "plan_not_before_s": plan_not_before_s,
             },
         )
 
@@ -233,7 +256,7 @@ class GamePlan(Plan):
             case=Case(kwargs["case"]),
             start=ENU(*kwargs["start"]),
             firmware=kwargs["firmware"],
-            start_time_s=kwargs["start_time_s"],
+            fly_not_before_s=kwargs["fly_not_before_s"],
             duration_s=kwargs["duration_s"],
             observer_sysids=list(kwargs["observer_sysids"]),
             settings=GameSettings.from_dict(kwargs["settings"]),
@@ -245,6 +268,7 @@ class GamePlan(Plan):
                 else None
             ),
             run_up_accel_mps2=kwargs.get("run_up_accel_mps2", 1.0),
+            plan_not_before_s=kwargs.get("plan_not_before_s"),
         )
 
 
@@ -253,7 +277,7 @@ def run_up_s(start_velocity: ENU | None, accel_mps2: float = 1.0) -> float:
     Seconds a `GamePlan` run-up takes to reach `start_velocity` from rest.
 
     The vehicle sets off this long before the game's start time (and must reach
-    its run-up point by then: allow for it when choosing `start_time_s`).
+    its run-up point by then: allow for it when choosing `fly_not_before_s`).
     """
     if start_velocity is None:
         return 0.0

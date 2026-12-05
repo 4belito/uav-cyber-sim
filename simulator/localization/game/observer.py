@@ -34,7 +34,7 @@ class ObserverGame(ControllerSpec):
     - `observer_sysids` — the observers (owned by this GCS), in state order;
       they fly `GamePlan(side="observers")`.
     - `spoofer_sysid` — the transmitter whose UKF estimate the observers chase.
-    - `start_time_s` / `duration_s` — sim seconds after launch, as `GamePlan`.
+    - `fly_not_before_s` / `duration_s` — sim seconds after launch, as `GamePlan`.
     - `settings` — `GameSettings` (same as the spoofer's).
     """
 
@@ -43,7 +43,7 @@ class ObserverGame(ControllerSpec):
     case: Case
     observer_sysids: list[int]
     spoofer_sysid: int
-    start_time_s: float
+    fly_not_before_s: float
     duration_s: float
     settings: GameSettings = field(default_factory=GameSettings)
 
@@ -54,7 +54,7 @@ class ObserverGame(ControllerSpec):
             "case": self.case.value,
             "observer_sysids": self.observer_sysids,
             "spoofer_sysid": self.spoofer_sysid,
-            "start_time_s": self.start_time_s,
+            "fly_not_before_s": self.fly_not_before_s,
             "duration_s": self.duration_s,
             "settings": self.settings.to_dict(),
         }
@@ -66,7 +66,7 @@ class ObserverGame(ControllerSpec):
             case=Case(data["case"]),
             observer_sysids=list(data["observer_sysids"]),
             spoofer_sysid=data["spoofer_sysid"],
-            start_time_s=data["start_time_s"],
+            fly_not_before_s=data["fly_not_before_s"],
             duration_s=data["duration_s"],
             settings=GameSettings.from_dict(data["settings"]),
         )

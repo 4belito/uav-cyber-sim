@@ -131,10 +131,15 @@ def make_path(
     wp_margin: float | None = None,
     stop_asking_pos: bool = True,
     firmware: Firmware = "ArduCopter",
+    not_before_s: float | None = None,
 ) -> Action[Step]:
-    """Create a FLY action with one step per waypoint, dispatched by firmware."""
+    """
+    Create a FLY action with one step per waypoint, dispatched by firmware.
+
+    `not_before_s`: the action begins no earlier (see `Action`).
+    """
     name = Action.Names.FLY
-    action = Action[Step](name=name, emoji=name.emoji)
+    action = Action[Step](name=name, emoji=name.emoji, not_before_s=not_before_s)
     if wps is None:
         return action
     step_cls: type[GoTo] = PlaneGoTo if firmware == "ArduPlane" else GoTo
@@ -248,11 +253,19 @@ class FollowTrajectory(PeriodicTargetStep):
 
 
 def make_follow_trajectory(
-    trajectory: Trajectory, duration_s: float, update_interval: float = 0.1
+    trajectory: Trajectory,
+    duration_s: float,
+    update_interval: float = 0.1,
+    not_before_s: float | None = None,
 ) -> Action[Step]:
-    """Create a FLY action that tracks `trajectory` for `duration_s` sim seconds."""
+    """
+    Create a FLY action that tracks `trajectory` for `duration_s` sim seconds.
+
+    `not_before_s`: the action begins no earlier (see `Action`); the trajectory's
+    `t = 0` is when it begins.
+    """
     name = Action.Names.FLY
-    action = Action[Step](name=name, emoji=name.emoji)
+    action = Action[Step](name=name, emoji=name.emoji, not_before_s=not_before_s)
     action.add(FollowTrajectory(trajectory, duration_s, update_interval))
     return action
 

@@ -71,6 +71,9 @@ class PursuitPlan(Plan):
     - **Timing:** set by the target: the vehicle heads wherever the target last
       reported itself, at up to `speed`.
     - **End:** never; the run ends at the simulation timeout.
+
+    With `plan_not_before_s`, the vehicle stays on the ground until then (the
+    plan's own `not_before_s`, see `Plan`).
     """
 
     def __init__(
@@ -81,8 +84,9 @@ class PursuitPlan(Plan):
         speed: float = 3.0,
         takeoff_alt: float = 1.0,
         update_interval: float = 1.0,
+        plan_not_before_s: float | None = None,
     ) -> None:
-        super().__init__(name=name)
+        super().__init__(name=name, not_before_s=plan_not_before_s)
         self.target_sysid = target_sysid
 
         self.extend(Plan.arm(firmware=firmware, navigation_speed=speed))
@@ -108,6 +112,7 @@ class PursuitPlan(Plan):
                 "takeoff_alt": takeoff_alt,
                 "update_interval": update_interval,
                 "firmware": firmware,
+                "plan_not_before_s": plan_not_before_s,
             },
         )
 
@@ -125,4 +130,5 @@ class PursuitPlan(Plan):
             takeoff_alt=kwargs.get("takeoff_alt", 1.0),
             update_interval=kwargs.get("update_interval", 1.0),
             firmware=kwargs["firmware"],
+            plan_not_before_s=kwargs.get("plan_not_before_s"),
         )

@@ -118,13 +118,15 @@ Every port constant in [simulator/config.py](simulator/config.py) (`VehPort`, `S
 Plans live in [simulator/planner/plans/](simulator/planner/plans/):
 
 - `AutoPlan` — waypoints uploaded as a mission, flown by the autopilot (AUTO mode)
-- `GuidedWaypointPlan` — waypoints sent one by one by Logic, the next once the previous is reached (GUIDED); optional `start_time_s` for a synchronized start
+- `GuidedWaypointPlan` — waypoints sent one by one by Logic, the next once the previous is reached (GUIDED); optional `fly_not_before_s` for a synchronized start
 - `TrajectoryPlan` — a continuous path `p(t)` tied to time (`CircularTrajectory`, `LinearTrajectory`), sampled every `update_interval` and sent with a velocity feed-forward; vehicles started together keep fixed relative timing
 - `PursuitPlan` — target not known in advance: re-read at runtime from another vehicle's Remote ID
 - `GamePlan` — one side of the Doppler localization game (`simulator/localization/game/`): the spoofer re-plans its own policy (iLQ or random) in a worker process; observers hold while their GCS steers them (`ObserverGameController`)
 - `InterventionPlan` — a GCS takes over an already-flying vehicle (no arm/takeoff), then holds, lands, or resumes the original mission
 
 Plans are composed of `Action` sequences (arm, takeoff, upload_mission, start_mission, land, etc.) defined in [simulator/planner/actions/](simulator/planner/actions/).
+
+Timing lives on `Action`: optional `not_before_s` (sim seconds after launch, `sim_elapsed_s`) holds an action until then, keeping the position stream (Remote ID) on. A `Plan` is an `Action`, so its own `not_before_s` keeps the vehicle on the ground, disarmed, before the whole plan; plan constructors take it as `plan_not_before_s` (start vehicles at different times; every plan but `InterventionPlan`). A gate reached more than `LATE_TOLERANCE_S` past its time logs a "begins late" warning. Plans with a main FLY action (`GuidedWaypointPlan`, `TrajectoryPlan`, `GamePlan`, and the GCS-side `ObserverGame`) also take `fly_not_before_s`: fly to the first point, hover, and set off together at that time.
 
 ### Coordinate Systems
 
