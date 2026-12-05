@@ -35,6 +35,11 @@ if TYPE_CHECKING:
 SPEED_OF_LIGHT_MPS = 299_792_458.0
 
 
+def wavelength_m(carrier_frequency_hz: float) -> float:
+    """Carrier wavelength `λ = c / f_c` (m)."""
+    return SPEED_OF_LIGHT_MPS / carrier_frequency_hz
+
+
 class RadioModelDict(TypedDict):
     """JSON form of `RadioModel`, for the process config files."""
 
@@ -90,7 +95,7 @@ class RadioModel:
     @property
     def wavelength_m(self) -> float:
         """Carrier wavelength `λ = c / f_c` (m)."""
-        return SPEED_OF_LIGHT_MPS / self.carrier_frequency_hz
+        return wavelength_m(self.carrier_frequency_hz)
 
     def reference_power_dbm(self) -> float:
         """Received power at the reference distance `d0` (free-space loss)."""

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import zmq
@@ -68,3 +69,20 @@ def create_zmq_socket(
         raise ValueError(f"Invalid socket type: {sockets_type}")
 
     return socket
+
+
+def wait_for_ack(sock: zmq.Socket[bytes], label: str) -> None:
+    """
+    Block until the Oracle answers "ACK" on a DONE socket.
+
+    Retries through receive timeouts (`zmq.Again`); any other reply is logged
+    as `"<label> ignoring unexpected message"` and skipped.
+    """
+    while True:
+        try:
+            msg = sock.recv_string()
+        except zmq.Again:
+            continue
+        if msg == "ACK":
+            return
+        logging.warning(f"{label} ignoring unexpected message: {msg}")

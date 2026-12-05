@@ -1,4 +1,4 @@
-"""Distance and bearing utilities for ENU coordinate arithmetic."""
+"""Small math utilities: ENU distance and bearing, PSD projection."""
 
 from __future__ import annotations
 
@@ -37,3 +37,10 @@ def enu_bearing(p1: ENU, p2: ENU) -> float | None:
 def connection_id(sysid: int) -> int:
     """Convert a system ID to a connection ID."""
     return (sysid - 1) % 255 + 1
+
+
+def project_psd(m: NDArray[np.float64], eps: float = 0.0) -> NDArray[np.float64]:
+    """Symmetrize `m` and floor its eigenvalues at `eps` (PSD projection)."""
+    w, v = np.linalg.eigh(0.5 * (m + m.T))
+    out: NDArray[np.float64] = (v * np.maximum(w, eps)) @ v.T
+    return out

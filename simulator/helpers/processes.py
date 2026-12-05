@@ -90,7 +90,10 @@ def create_process(
     # Drop a broken GNOME terminal session (VNC).
     env.pop("GNOME_TERMINAL_SERVICE", None)
     env.pop("GNOME_TERMINAL_SCREEN", None)
-    if visible and platform.system() == "Linux":
+    argv = bash_cmd
+    if visible:
+        if platform.system() != "Linux":
+            raise OSError("Unsupported OS for visible terminal mode.")
         display_env = env.get("DISPLAY")
         if not display_env:
             raise RuntimeError("DISPLAY not set. X11 forwarding may not be active.")
@@ -110,7 +113,7 @@ def create_process(
             or "SNAP" in env
             or snap_gtk
         ):
-            terminal_cmd = [
+            argv = [
                 "xterm",
                 "-fa",
                 "DejaVu Sans Mono",
@@ -124,7 +127,7 @@ def create_process(
                 "-e",
             ] + bash_cmd
         else:
-            terminal_cmd = [
+            argv = [
                 "gnome-terminal",
                 "--title",
                 title,
@@ -132,23 +135,13 @@ def create_process(
                 "--",
             ] + bash_cmd
 
-        proc = Popen(
-            terminal_cmd,
-            env=env,
-            cwd=cwd,
-            start_new_session=new_process_group,
-        )
-        if role is not None:
-            _register_process(proc, role, sysid)
-        return proc
-
-    if visible:
-        raise OSError("Unsupported OS for visible terminal mode.")
-
+    # A visible terminal shows the output (`redirect` already silences the
+    # command itself); a hidden one discards it when asked.
+    output = DEVNULL if suppress_output and not visible else None
     proc = Popen(
-        bash_cmd,
-        stdout=DEVNULL if suppress_output else None,
-        stderr=DEVNULL if suppress_output else None,
+        argv,
+        stdout=output,
+        stderr=output,
         env=env,
         cwd=cwd,
         start_new_session=new_process_group,

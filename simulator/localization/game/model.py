@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 
-from simulator.entities.radio import SPEED_OF_LIGHT_MPS
+from simulator.entities.radio import wavelength_m
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -67,7 +67,7 @@ class GameParameters:
     @property
     def wavelength_m(self) -> float:
         """Carrier wavelength `λ` (m)."""
-        return SPEED_OF_LIGHT_MPS / self.carrier_frequency_hz
+        return wavelength_m(self.carrier_frequency_hz)
 
 
 def n_observers(x: FloatArray) -> int:

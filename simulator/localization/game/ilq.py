@@ -32,10 +32,11 @@ to positive values) and so plan moves that helped the observers:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
+from simulator.helpers.math import project_psd
 from simulator.localization.game.model import (
     FloatArray,
     GameParameters,
@@ -95,13 +96,6 @@ def _linear_matrices(n_obs: int, dt: float) -> tuple[FloatArray, FloatArray]:
         a[r : r + 3, r + 3 : r + 6] = dt * np.eye(3)
         b[r : r + 6, 3 * vehicle : 3 * vehicle + 3] = block
     return a, b
-
-
-def _psd(m: FloatArray) -> FloatArray:
-    """Project a symmetric matrix onto the positive semidefinite cone."""
-    w, v = np.linalg.eigh(0.5 * (m + m.T))
-    out: FloatArray = (v * np.maximum(w, 0.0)) @ v.T
-    return out
 
 
 def _backward(
@@ -164,7 +158,7 @@ def _backward(
             pv, sv = values[i]
             ki, kf = k_fb[k, idx], k_ff[k, idx]
             q_x = p.dt * sign * lx[k]
-            q_xx = p.dt * _psd(sign * lxx[k])
+            q_xx = p.dt * project_psd(sign * lxx[k])
             new_p = q_xx + r_w * ki.T @ ki + a_cl.T @ pv @ a_cl
             new_s = q_x + ki.T @ (r_w * (kf + u[k, idx])) + a_cl.T @ (sv + pv @ affine)
             values[i] = (0.5 * (new_p + new_p.T), new_s)
@@ -193,7 +187,7 @@ def _forward(
     new_u = u.copy()
     for k in range(len(u)):
         proposal = u[k] + alphas * k_ff[k] + k_fb[k] @ (new_xs[k] - xs[k])
-        uk = np.where(moves, proposal, u[k])
+        uk = cast("FloatArray", np.where(moves, proposal, u[k]))
         uo = clip_rows(uk[:no], p.observer_accel_max)
         us = clip_norm(uk[no:], p.spoofer_accel_max)
         new_u[k] = np.concatenate([uo.reshape(-1), us])
@@ -223,13 +217,15 @@ def _solve(
     u = np.concatenate([u_o.reshape(len(u_o), no), u_s], axis=1)
     xs = rollout(x0, u_o, u_s, p)
     cost = objective(xs, u_o, u_s, p)
-    is_obs = np.arange(u.shape[1]) < no
+    # 1.0 on the observers' control columns, 0.0 on the spoofer's.
+    is_obs = np.zeros(u.shape[1])
+    is_obs[:no] = 1.0
     # (controls, plans observers?, plans spoofer?, does new cost beat old?)
     players: list[tuple[FloatArray, bool, bool, Callable[[float, float], bool]]] = []
     if opt_o:
         players.append((is_obs, True, False, lambda new, old: new < old))
     if opt_s:
-        players.append((~is_obs, False, True, lambda new, old: new > old))
+        players.append((1.0 - is_obs, False, True, lambda new, old: new > old))
 
     def cost_of(xs_: FloatArray, u_: FloatArray) -> float:
         return objective(xs_, *_split(u_, n_obs), p)

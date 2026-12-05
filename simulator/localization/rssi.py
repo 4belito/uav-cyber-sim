@@ -31,6 +31,22 @@ if TYPE_CHECKING:
 MIN_OBSERVERS = 4  # unconstrained linearized 3-D multilateration needs >= 4
 
 
+def _valid_observations(
+    positions: Sequence[ENU], ranges_m: Sequence[float]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """
+    Observer positions `(n, 3)` and ranges `(n,)`, keeping only finite positions
+    with finite, positive ranges; `None` if fewer than `MIN_OBSERVERS` remain.
+    """
+    p: NDArray[np.float64] = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
+    r: NDArray[np.float64] = np.asarray(ranges_m, dtype=np.float64)
+    valid = np.all(np.isfinite(p), axis=1) & np.isfinite(r) & (r > 0.0)
+    p, r = p[valid], r[valid]
+    if len(p) < MIN_OBSERVERS:
+        return None
+    return p, r
+
+
 def multilaterate(positions: Sequence[ENU], ranges_m: Sequence[float]) -> ENU | None:
     """
     Solve `||x - p_i|| = r_i` for `x` by linearized least squares.
@@ -40,12 +56,10 @@ def multilaterate(positions: Sequence[ENU], ranges_m: Sequence[float]) -> ENU | 
     Non-finite or non-positive ranges are dropped first. Returns `None` when
     fewer than four observers remain or the geometry is degenerate (rank < 3).
     """
-    p: NDArray[np.float64] = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
-    r: NDArray[np.float64] = np.asarray(ranges_m, dtype=np.float64)
-    valid = np.all(np.isfinite(p), axis=1) & np.isfinite(r) & (r > 0.0)
-    p, r = p[valid], r[valid]
-    if len(p) < MIN_OBSERVERS:
+    obs = _valid_observations(positions, ranges_m)
+    if obs is None:
         return None
+    p, r = obs
     a: NDArray[np.float64] = 2.0 * (p[1:] - p[0])
     b: NDArray[np.float64] = (
         np.sum(p[1:] ** 2, axis=1) - float(p[0] @ p[0]) + r[0] ** 2 - r[1:] ** 2
@@ -64,12 +78,10 @@ def _range_position_covariance(
     range_std_m: float,
 ) -> PositionCovariance | None:
     """Approximate position covariance from range noise and local geometry."""
-    p: NDArray[np.float64] = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
-    r: NDArray[np.float64] = np.asarray(ranges_m, dtype=np.float64)
-    valid = np.all(np.isfinite(p), axis=1) & np.isfinite(r) & (r > 0.0)
-    p, r = p[valid], r[valid]
-    if len(p) < MIN_OBSERVERS:
+    obs = _valid_observations(positions, ranges_m)
+    if obs is None:
         return None
+    p, r = obs
 
     delta: NDArray[np.float64] = np.asarray(list(target), dtype=np.float64) - p
     distances: NDArray[np.float64] = np.linalg.norm(delta, axis=1)

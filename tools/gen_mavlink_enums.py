@@ -18,23 +18,10 @@ Run from the repo root:
 
 from __future__ import annotations
 
-import importlib.util
 import os
 
+from _common import MAVLINK_HELPERS, make_docstring, write_init_file, write_source
 from pymavlink import mavutil
-
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_MAVLINK_HELPERS = os.path.join(
-    _REPO_ROOT, "simulator", "helpers", "connections", "mavlink"
-)
-
-_codegen_path = os.path.join(_REPO_ROOT, "simulator", "helpers", "codegen.py")
-_spec = importlib.util.spec_from_file_location("codegen", _codegen_path)
-assert _spec is not None and _spec.loader is not None
-_codegen = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_codegen)  # type: ignore[union-attr]
-make_docstring = _codegen.make_docstring
-write_init_file = _codegen.write_init_file
 
 # Define constants to loop over
 ENUM_DEFS = [
@@ -212,14 +199,11 @@ def write_enum_file(
 ) -> None:
     """Write generated IntEnum to file."""
     code = generate_enum_source(name, doc, values, key, group)
-    os.makedirs(os.path.dirname(outfile), exist_ok=True)
-    with open(outfile, "w") as f:
-        f.write(code)
-    print(f"✅ Enum written to {outfile}")
+    write_source(outfile, code, "Enum")
 
 
 if __name__ == "__main__":
-    enum_dir = os.path.join(_MAVLINK_HELPERS, "enums")
+    enum_dir = os.path.join(MAVLINK_HELPERS, "enums")
 
     for enum in ENUM_DEFS:
         outfile = os.path.join(enum_dir, f"{enum['name'].lower()}.py")

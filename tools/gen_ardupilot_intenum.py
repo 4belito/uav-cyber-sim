@@ -18,34 +18,21 @@ Run from the repo root:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import re
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-_REPO_ROOT = os.path.dirname(BASE_DIR)
-_ARDUPILOT_HELPERS = os.path.join(_REPO_ROOT, "simulator", "helpers", "ardupilot")
-_codegen_path = os.path.join(_REPO_ROOT, "simulator", "helpers", "codegen.py")
-_spec = importlib.util.spec_from_file_location("codegen", _codegen_path)
-assert _spec is not None and _spec.loader is not None
-_codegen = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_codegen)  # type: ignore[union-attr]
-make_docstring = _codegen.make_docstring
-write_init_file = _codegen.write_init_file
+from _common import (
+    ARDUPILOT_HELPERS,
+    REPO_ROOT,
+    existing_enum_names,
+    make_docstring,
+    write_init_file,
+    write_source,
+)
 
-
-def _existing_enum_names(enums_dir: str) -> list[str]:
-    """Parse class names from enums/__init__.py without importing the module."""
-    init_path = os.path.join(enums_dir, "__init__.py")
-    if not os.path.exists(init_path):
-        return []
-    with open(init_path) as f:
-        return re.findall(r"^from \.\w+ import (\w+)", f.read(), re.MULTILINE)
-
-
-PARAM_PATH = os.path.join(_ARDUPILOT_HELPERS, "ardupilot.pdef.json")
-_PDEF_REL = os.path.relpath(PARAM_PATH, _REPO_ROOT)
+PARAM_PATH = os.path.join(ARDUPILOT_HELPERS, "ardupilot.pdef.json")
+_PDEF_REL = os.path.relpath(PARAM_PATH, REPO_ROOT)
 
 manual_imports: list[
     str
@@ -114,17 +101,14 @@ def generate_int_enum(enum_name: str, values: dict[str, str], description: str) 
 
 def write_int_enum_file(
     name: str, values: dict[str, str], outfile: str, description: str
-):
+) -> None:
     """Write an IntEnum class to the specified output file."""
     code = generate_int_enum(name, values, description)
-    os.makedirs(os.path.dirname(outfile), exist_ok=True)
-    with open(outfile, "w") as f:
-        f.write(code)
-    print(f"\u2705 IntEnum written to {outfile}")
+    write_source(outfile, code, "IntEnum")
 
 
 if __name__ == "__main__":
-    ENUM_DIR = os.path.join(_ARDUPILOT_HELPERS, "enums")
+    ENUM_DIR = os.path.join(ARDUPILOT_HELPERS, "enums")
     for param in PARAM_DEFS:
         enum_name = param["name"]
         outfile = os.path.join(ENUM_DIR, f"{enum_name.lower()}.py")
@@ -133,4 +117,4 @@ if __name__ == "__main__":
         write_int_enum_file(enum_name, values, outfile, description)
 
     generated = [p["name"] for p in PARAM_DEFS]
-    write_init_file(ENUM_DIR, generated + _existing_enum_names(ENUM_DIR))
+    write_init_file(ENUM_DIR, generated + existing_enum_names(ENUM_DIR))

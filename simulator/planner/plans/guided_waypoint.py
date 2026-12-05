@@ -8,7 +8,7 @@ from simulator.helpers.coordinates import ENU, ENUPose, ENUs
 from simulator.helpers.math import enu_bearing
 from simulator.planner.actions import (
     make_hold,
-    make_land,
+    make_land_at,
     make_path,
     make_takeoff,
 )
@@ -69,20 +69,18 @@ class GuidedWaypointPlan(Plan):
             )
             nav_wps = nav_wps[1:]
         self.add(make_path(wps=nav_wps, wp_margin=wp_margin, firmware=firmware))
-        if not land:
-            self.add(make_hold())
-        elif firmware == "ArduPlane":
-            land_wp = ENUPose(wps[-1].x, wps[-1].y, 0, land_bearing or 0.0)
+        if land:
             self.add(
-                make_land(
-                    land_wp=land_wp,
+                make_land_at(
+                    wps[-1],
                     firmware=firmware,
+                    land_bearing=land_bearing,
                     autoland_alt=autoland_alt,
                     autoland_wp_dist=autoland_wp_dist,
                 )
             )
         else:
-            self.add(make_land(firmware=firmware))
+            self.add(make_hold())
 
         self._spec = PlanSpec(
             plan_class="GuidedWaypointPlan",
@@ -143,10 +141,6 @@ class GuidedWaypointPlan(Plan):
         land: bool = True,
     ) -> Self:
         """Create a rectangular guided plan."""
-        if enu_origin is None:
-            enu_origin = ENUPose(0, 0, 0, 0)
-        if relative_home is None:
-            relative_home = ENUPose(0, 0, 0, 0)
         rel_wps = Plan.create_rectangle_path(
             xlen=xlen, ylen=ylen, alt=alt, clockwise=clockwise
         )
@@ -217,10 +211,6 @@ class GuidedWaypointPlan(Plan):
         land: bool = True,
     ) -> Self:
         """Create a square guided plan."""
-        if enu_origin is None:
-            enu_origin = ENUPose(0, 0, 0, 0)
-        if relative_home is None:
-            relative_home = ENUPose(0, 0, 0, 0)
         return cls.rectangle_traj(
             xlen=side_len,
             ylen=side_len,

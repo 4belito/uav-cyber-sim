@@ -13,7 +13,7 @@ import zmq
 
 from simulator.config import SimPort, VehPort
 from simulator.entities.riddata import RIDData, RIDFrame, RIDReception
-from simulator.helpers.connections import create_zmq_socket
+from simulator.helpers.connections import create_zmq_socket, wait_for_ack
 from simulator.helpers.connections.mavlink.streams import make_json_safe
 from simulator.helpers.coordinates import ENU, GRA
 from simulator.runtime.vehicle.adsb_conversion import rid_to_adsb_beacon
@@ -119,25 +119,12 @@ class RIDManager:
 
         if report_done:
             self._done_sock.send_string("DONE")  # type: ignore
-            self._wait_until_ack()
+            wait_for_ack(self._done_sock, f"RID {self.sysid}")
         self._in_sock.close(linger=0)
         self._out_sock.close(linger=0)
         self._adsb_out_sock.close(linger=0)
         self._done_sock.close(linger=0)
         self._ctx.term()
-
-    def _wait_until_ack(self):
-        """Wait until Oracle acknowledges DONE message."""
-        while True:
-            try:
-                msg = self._done_sock.recv_string()
-            except zmq.Again:
-                continue
-
-            if msg == "ACK":
-                return
-            else:
-                logging.warning(f"RID {self.sysid} ignoring unexpected message: {msg}")
 
     def update(self, payload: dict[str, str | float | int]) -> None:
         """Update internal RID state from MAVLink-derived payload."""

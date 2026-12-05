@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, TypedDict
 import numpy as np
 
 from simulator.helpers.coordinates import ENU
+from simulator.helpers.math import project_psd
 from simulator.localization.estimate import RIDEstimate, as_position_covariance
 
 if TYPE_CHECKING:
@@ -160,14 +161,6 @@ class _Track:
     t: float
 
 
-def _psd(m: NDArray[np.float64], eps: float) -> NDArray[np.float64]:
-    """Symmetrize and floor the eigenvalues at `eps`."""
-    sym: NDArray[np.float64] = 0.5 * (m + m.T)
-    w, v = np.linalg.eigh(sym)
-    out: NDArray[np.float64] = (v * np.maximum(w, eps)) @ v.T
-    return out
-
-
 class DopplerFilter:
     """The unscented Kalman filter math (stateless; tracks are passed in)."""
 
@@ -197,7 +190,7 @@ class DopplerFilter:
         """`2n+1` sigma points around `mean`."""
         n = len(mean)
         scale = n + self._lam
-        cov = _psd(cov, self.s.covariance_eps)
+        cov = project_psd(cov, self.s.covariance_eps)
         try:
             root = np.linalg.cholesky(scale * (cov + self.s.covariance_eps * np.eye(n)))
         except np.linalg.LinAlgError:
@@ -224,7 +217,9 @@ class DopplerFilter:
         mean = self._wm @ pts
         d = pts - mean
         track.mean = mean
-        track.cov = _psd(q + (self._wc[:, None] * d).T @ d, self.s.covariance_eps)
+        track.cov = project_psd(
+            q + (self._wc[:, None] * d).T @ d, self.s.covariance_eps
+        )
 
     def measure(
         self,
@@ -258,7 +253,7 @@ class DopplerFilter:
             + (self.s.velocity_std_mps / self.wavelength_m) ** 2
         )
         r = var * np.eye(len(z))
-        s_cov = _psd(r + (self._wc[:, None] * dz).T @ dz, self.s.covariance_eps)
+        s_cov = project_psd(r + (self._wc[:, None] * dz).T @ dz, self.s.covariance_eps)
         cross = (self._wc[:, None] * dx).T @ dz
         nu = z - z_hat
         try:
@@ -270,7 +265,9 @@ class DopplerFilter:
             return False
         gain = cross @ s_inv
         track.mean = track.mean + gain @ nu
-        track.cov = _psd(track.cov - gain @ s_cov @ gain.T, self.s.covariance_eps)
+        track.cov = project_psd(
+            track.cov - gain @ s_cov @ gain.T, self.s.covariance_eps
+        )
         return True
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import pickle
@@ -20,8 +19,13 @@ from simulator.config import (
     SimPort,
     VehPort,
 )
+from simulator.configs import parse_config_args
 from simulator.control import ControllerSpec, GCSContext, poll_timeout
-from simulator.helpers.connections import create_udp_conn, create_zmq_socket
+from simulator.helpers.connections import (
+    create_udp_conn,
+    create_zmq_socket,
+    wait_for_ack,
+)
 from simulator.helpers.connections.mavlink.customenums.customcmd import CustomCmd
 from simulator.helpers.coordinates import GRA, GRAs
 from simulator.helpers.logging.data_logger import DataLogger
@@ -45,7 +49,7 @@ heartbeat_event = mavutil.periodic_event(HEARTBEAT_FREQUENCY)
 
 def main():
     """Run a GCS instance to monitor Vehicles."""
-    config_path, verbose = parse_arguments()
+    config_path, verbose = parse_config_args("Single GCS", "gcs_config_1.json")
     with open(config_path) as f:
         gcs_config = json.load(f)
     setup_logging(
@@ -153,7 +157,7 @@ class GCS(ManagedProcess):
             if not self.stopping:
                 self._done_sock.send_string("DONE")  # type: ignore
                 logging.info("DONE message sent to Oracle")
-                self._wait_until_ack()
+                wait_for_ack(self._done_sock, f"GCS {self.name}")
         finally:
             # Flush even when `run` is called directly rather than via `run_process`.
             self.run_close_once()
@@ -177,19 +181,6 @@ class GCS(ManagedProcess):
 
         self._done_sock.close(linger=0)
         self._ctx.term()
-
-    def _wait_until_ack(self):
-        """Wait until Oracle acknowledges DONE message."""
-        while True:
-            try:
-                msg = self._done_sock.recv_string()
-            except zmq.Again:
-                continue
-
-            if msg == "ACK":
-                return
-            else:
-                logging.warning(f"GCS {self.name} ignoring unexpected message: {msg}")
 
     def _launch_vehicles(self) -> list[VehicleRuntime]:
         """Launch ArduPilot and logic processes for each Vehicle."""
@@ -328,26 +319,6 @@ class GCS(ManagedProcess):
         for proc in procs.values():
             proc.poll()  # reap our direct children
         logging.debug(f"Processes of Vehicle {sysid} terminated")
-
-
-def parse_arguments() -> tuple[str, int]:
-    """Parse List of GCS system IDs and GCS name."""
-    parser = argparse.ArgumentParser(description="Single GCS")
-    parser.add_argument(
-        "--config-path",
-        type=str,
-        required=True,
-        help="Path to the GCS configuration file (e.g. gcs_config_1.json)",
-    )
-    parser.add_argument(
-        "--verbose",
-        type=int,
-        required=False,
-        default=1,
-        help="Verbosity level (0=silent, 1=normal, 2=debug)",
-    )
-    args = parser.parse_args()
-    return args.config_path, args.verbose
 
 
 if __name__ == "__main__":

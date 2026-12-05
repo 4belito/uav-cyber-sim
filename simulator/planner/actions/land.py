@@ -233,3 +233,29 @@ def make_land(
             )
         )
     return land
+
+
+def make_land_at(
+    last_wp: ENU,
+    firmware: Firmware,
+    land_bearing: float | None = None,
+    autoland_alt: float | None = None,
+    autoland_wp_dist: float | None = None,
+) -> Action[Step]:
+    """
+    Create the LAND action that ends a waypoint plan at `last_wp`.
+
+    ArduPlane lands on the ground below `last_wp`, heading `land_bearing`
+    (0 if None); a copter lands where it is and ignores the other arguments.
+    """
+    land_wp = (
+        ENUPose(last_wp.x, last_wp.y, 0, land_bearing or 0.0)
+        if firmware == "ArduPlane"
+        else None
+    )
+    return make_land(
+        land_wp=land_wp,
+        firmware=firmware,
+        autoland_alt=autoland_alt,
+        autoland_wp_dist=autoland_wp_dist,
+    )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Generator, Iterable
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 import folium
@@ -25,6 +25,16 @@ def float_nans(n: int) -> Generator[float, None, None]:
 
 
 # === Base coordinate and pose types ===
+def _global_int(lat: float, lon: float, alt: float) -> tuple[int, int, int]:
+    """Degrees and meters -> MAVLink lat_e7, lon_e7, alt_mm."""
+    return int(lat * 1e7), int(lon * 1e7), int(alt * 1e3)
+
+
+def _global_int_alt_m(lat: float, lon: float, alt: float) -> tuple[int, int, float]:
+    """Degrees and meters -> MAVLink lat_e7, lon_e7 with altitude kept in meters."""
+    return int(lat * 1e7), int(lon * 1e7), alt
+
+
 class XY(NamedTuple):
     """Abstract 2D Cartesian coordinate (e.g., on a mission map)."""
 
@@ -72,12 +82,6 @@ class XY(NamedTuple):
     def norm(self) -> float:
         """Return the Euclidean norm of the XY vector."""
         return math.sqrt(self.x**2 + self.y**2)
-
-    @classmethod
-    def div(cls, a: Self, b: Self) -> Self:
-        """Element-wise division of two XY vectors (a / b)."""
-        assert b.x != 0 and b.y != 0, "Division by zero in XY.div"
-        return cls(a.x / b.x, a.y / b.y)
 
 
 class XYZ(NamedTuple):
@@ -139,11 +143,11 @@ class LLA(NamedTuple):
 
     def to_global_int(self) -> tuple[int, int, int]:
         """MAVLink GLOBAL_POSITION_INT fields: lat_e7, lon_e7, alt_mm."""
-        return int(self.lat * 1e7), int(self.lon * 1e7), int(self.alt * 1e3)
+        return _global_int(self.lat, self.lon, self.alt)
 
     def to_global_int_alt_in_meters(self) -> tuple[int, int, float]:
         """MAVLink fields with altitude in meters instead of mm."""
-        return int(self.lat * 1e7), int(self.lon * 1e7), self.alt
+        return _global_int_alt_m(self.lat, self.lon, self.alt)
 
     @classmethod
     def distance(cls, a: Self, b: Self) -> float:
@@ -216,11 +220,11 @@ class LLAPose(NamedTuple):
 
     def to_global_int(self) -> tuple[int, int, int]:
         """MAVLink GLOBAL_POSITION_INT fields: lat_e7, lon_e7, alt_mm."""
-        return int(self.lat * 1e7), int(self.lon * 1e7), int(self.alt * 1e3)
+        return _global_int(self.lat, self.lon, self.alt)
 
     def to_global_int_alt_in_meters(self) -> tuple[int, int, float]:
         """MAVLink fields with altitude in meters instead of mm."""
-        return int(self.lat * 1e7), int(self.lon * 1e7), self.alt
+        return _global_int_alt_m(self.lat, self.lon, self.alt)
 
     @classmethod
     def nan(cls) -> Self:
@@ -315,16 +319,6 @@ class ENU(XYZ):
         """Vectorize `to_rel` over a sequence of absolute ENU/ENUPose."""
         return [self.to_rel(p) for p in abss]
 
-    def to_abs_iter(self, rels: Iterable[ENU | ENUPose]) -> Iterator[ENU]:
-        """Iterate relative ENU/ENUPose → absolute ENU."""
-        for p in rels:
-            yield self.to_abs(p)
-
-    def to_rel_iter(self, abss: Iterable[ENU | ENUPose]) -> Iterator[ENU]:
-        """Iterate absolute ENU/ENUPose → relative ENU."""
-        for p in abss:
-            yield self.to_rel(p)
-
     def short(self, decimal_places: int = 2) -> ENU:
         """Return a copy of this ENU with coordinates rounded if needed."""
         return ENU(*(format_component(component, decimal_places) for component in self))
@@ -372,12 +366,9 @@ class GRA(LLA):
         return GRA(lat, lon, alt)
 
     @staticmethod
-    def from_msn_item_int(lat_e7: int, lon_e7: int, alt_mm: int) -> GRA:
-        """Create a GRA from MAVLink GLOBAL_POSITION_INT message fields."""
-        lat = lat_e7 / 1e7
-        lon = lon_e7 / 1e7
-        alt = alt_mm
-        return GRA(lat, lon, alt)
+    def from_msn_item_int(lat_e7: int, lon_e7: int, alt_m: float) -> GRA:
+        """Create a GRA from MISSION_ITEM_INT fields (x, y in 1e7 deg; z in m)."""
+        return GRA(lat_e7 / 1e7, lon_e7 / 1e7, alt_m)
 
     # ---- Batch helpers (GRA) ----
     def to_rel_all(self, points: Iterable[GRA | GRAPose]) -> list[ENU]:
@@ -387,16 +378,6 @@ class GRA(LLA):
     def to_abs_all(self, offsets: Iterable[ENU | ENUPose]) -> list[GRA]:
         """Vectorize `to_abs` over a sequence of ENU/ENUPose offsets."""
         return [self.to_abs(v) for v in offsets]
-
-    def to_rel_iter(self, points: Iterable[GRA | GRAPose]) -> Iterator[ENU]:
-        """Iterate GRA/GRAPose → ENU relative to this origin."""
-        for p in points:
-            yield self.to_rel(p)
-
-    def to_abs_iter(self, offsets: Iterable[ENU | ENUPose]) -> Iterator[GRA]:
-        """Iterate ENU/ENUPose → GRA absolute from this origin."""
-        for v in offsets:
-            yield self.to_abs(v)
 
     def draw(self, map_obj: folium.Map, label: str, color: Color):
         """Draws a GRAPose as a marker on a folium map."""
@@ -447,16 +428,6 @@ class ENUPose(XYZPose):
     def to_abs_all(self, offsets: Iterable[ENU | ENUPose]) -> list[ENUPose]:
         """Vectorize `to_abs` over a sequence of ENU/ENUPose offsets."""
         return [self.to_abs(v) for v in offsets]
-
-    def to_rel_iter(self, points: Iterable[ENU | ENUPose]) -> Iterator[ENUPose]:
-        """Iterate ENU/ENUPose → relative ENUPose."""
-        for p in points:
-            yield self.to_rel(p)
-
-    def to_abs_iter(self, offsets: Iterable[ENU | ENUPose]) -> Iterator[ENUPose]:
-        """Iterate ENU/ENUPose → absolute ENUPose."""
-        for v in offsets:
-            yield self.to_abs(v)
 
     @staticmethod
     def unpose_all(poses: Iterable[ENUPose]) -> list[ENU]:
@@ -559,16 +530,6 @@ class GRAPose(LLAPose):
     def to_rel_all(self, points: Iterable[GRA | GRAPose]) -> ENUPoses:
         """Vectorize `to_rel` over a sequence of GRA/GRAPose points."""
         return [self.to_rel(p) for p in points]
-
-    def to_abs_iter(self, rels: Iterable[ENU | ENUPose]) -> Iterator[GRAPose]:
-        """Iterate ENU/ENUPose → absolute GRAPose."""
-        for v in rels:
-            yield self.to_abs(v)
-
-    def to_rel_iter(self, points: Iterable[GRA | GRAPose]) -> Iterator[ENUPose]:
-        """Iterate GRA/GRAPose → relative ENUPose."""
-        for p in points:
-            yield self.to_rel(p)
 
     @staticmethod
     def unpose_all(poses: Iterable[GRAPose]) -> GRAs:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import time
@@ -12,6 +11,7 @@ from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
 
 from simulator.config import LOGS_PATH, VehPort
+from simulator.configs import parse_config_args
 from simulator.entities.spoof_profile import SpoofProfile
 from simulator.helpers.connections import (
     MAVConnection,
@@ -362,7 +362,9 @@ class Logic(ManagedProcess):
 
 def main():
     """Entry point for the Multi-Vehicle MAVLink Logic."""
-    config_path, verbose = parse_arguments()
+    config_path, verbose = parse_config_args(
+        description="Single Vehicle MAVLink Logic", config_example="logic_config_1.json"
+    )
     config = Logic.load_config(config_path)
     setup_logging(
         LOGS_PATH / "logics" / f"logic_{config['sysid']}.log",
@@ -370,25 +372,6 @@ def main():
         console_output=True,
     )
     run_process(Logic(config))
-
-
-def parse_arguments() -> tuple[str, int | None]:
-    """Parse a single system ID."""
-    parser = argparse.ArgumentParser(description="Single Vehicle MAVLink Logic")
-    parser.add_argument(
-        "--config-path",
-        type=str,
-        required=True,
-        help="Path to the logic configuration file (e.g. logic_config_1.json)",
-    )
-    parser.add_argument(
-        "--verbose",
-        type=int,
-        required=False,
-        help="verbosity level (e.g. 0,1,2,3)",
-    )
-    args = parser.parse_args()
-    return (args.config_path, args.verbose)
 
 
 if __name__ == "__main__":

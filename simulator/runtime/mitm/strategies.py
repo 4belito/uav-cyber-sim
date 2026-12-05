@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, TypeAlias, TypeVar, cast
 
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
 
+from simulator.helpers.connections.mavlink.streams import encode_position_target
 from simulator.helpers.coordinates import ENU, GRA
 
 if TYPE_CHECKING:
@@ -476,7 +477,6 @@ class HijackPursuitStrategy(MITMStrategy):
 
     _GUIDED_CUSTOM_MODE = 4  # ArduCopter GUIDED
     _GUIDED_MODE_NAME = "GUIDED"  # name scrubbed from mode-change STATUSTEXTs
-    _POSITION_TYPE_MASK = 0b110111111000  # position only (ignore vel/accel/yaw)
 
     def __init__(
         self,
@@ -565,7 +565,6 @@ class HijackPursuitStrategy(MITMStrategy):
     def _inject_target(self, rid: RIDData) -> None:
         if self.ctx is None:
             return
-        lat_e7, lon_e7, alt_m = rid.gra_pos.to_global_int_alt_in_meters()
         logging.info(
             "MITM hijack-pursuit: redirecting vehicle %s to target %s at "
             "(%.7f, %.7f, %.1f)",
@@ -573,25 +572,13 @@ class HijackPursuitStrategy(MITMStrategy):
             self.target_sysid,
             rid.gra_pos.lat,
             rid.gra_pos.lon,
-            alt_m,
+            rid.gra_pos.alt,
         )
-        setpoint = self._builder.set_position_target_global_int_encode(
-            10,  # time_boot_ms
+        setpoint = encode_position_target(
+            self._builder,
             self.ctx.sysid,  # target_system
             1,  # target_component (autopilot)
-            mavlink.MAV_FRAME_GLOBAL_INT,
-            self._POSITION_TYPE_MASK,
-            lat_e7,
-            lon_e7,
-            alt_m,
-            0,
-            0,
-            0,  # vx, vy, vz
-            0,
-            0,
-            0,  # afx, afy, afz
-            0,
-            0,  # yaw, yaw_rate
+            rid.gra_pos,
         )
         self.ctx.inject_to_logic(setpoint)
 
