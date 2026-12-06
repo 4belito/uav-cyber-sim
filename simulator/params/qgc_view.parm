@@ -1,0 +1,18 @@
+# ===============================
+# Overlay: QGroundControl as a view-only display (seeded runs)
+# ===============================
+# In a seeded run QGC reaches SITL's SERIAL1 only through a one-way relay, so
+# its REQUEST_DATA_STREAM never arrives and copter's default rates there are 0
+# (heartbeats only). These set, at boot, the rates QGC would have asked for.
+#
+# SERIAL1 is MAVLink channel 1, whose parameters are `MAV2_*` (`MAVn_` counts
+# from 1: SERIAL0 is `MAV1_`). Channels go to the MAVLink serials in order, and
+# SERIAL0/SERIAL1 are always the first two.
+
+MAV2_RAW_SENS 2
+MAV2_EXT_STAT 2
+MAV2_RC_CHAN 2
+MAV2_POSITION 3
+MAV2_EXTRA1 10
+MAV2_EXTRA2 10
+MAV2_EXTRA3 3

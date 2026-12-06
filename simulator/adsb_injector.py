@@ -9,17 +9,24 @@ This module behaves like a real ADS-B receiver:
 - injects them into ArduPilot via a serial port
 
 It does NOT generate traffic and does NOT know about Remote ID.
+
+In a seeded run (`--clock`) it is stepped by the conductor instead: beacons are
+read once per clock step, and SITL's SERIAL5 connects to it over TCP
+(`VehPort.ADSB_SERIAL5`) rather than through the socat PTY pair.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import time
 from typing import TYPE_CHECKING
 
 import zmq
 
+from simulator.clock import ClockClient, now, run_stepped
+from simulator.clock.zmq_link import EpochReceiver
 from simulator.config import LOGS_PATH, VehPort
 from simulator.helpers.connections import create_zmq_socket
 from simulator.helpers.connections.mavlink.conn import connect, send_heartbeat
@@ -28,6 +35,7 @@ from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.shutdown import ManagedProcess, run_process
 
 if TYPE_CHECKING:
+    from simulator.clock.participants import ClockConfig
     from simulator.entities.adsb import ADSBBeacon
     from simulator.helpers.connections.mavlink.customtypes.mavconn import MAVConnection
 
@@ -44,13 +52,23 @@ ADSB_FLAGS_VALID_CALLSIGN = 16
 ADSB_FLAGS_SIMULATED = 64
 ADSB_FLAGS_VERTICAL_VELOCITY_VALID = 128
 
+HEARTBEAT_PERIOD_S = 1.0
+
 
 # ADS-B injector
 class ADSBInjector(ManagedProcess):
     """ADS-B device adapter: ZMQ ADSBBeacon -> MAVLink ADSB_VEHICLE -> serial."""
 
-    def __init__(self, sysid: int, baudrate: int, port_offset: int):
+    def __init__(
+        self,
+        sysid: int,
+        baudrate: int,
+        port_offset: int,
+        clock: ClockConfig | None = None,
+    ):
         super().__init__()
+        self.sysid = sysid
+        self.clock_config = clock
         self.uart = f"/tmp/adsb_{sysid}_injector"
         self.baudrate = baudrate
         self.port_offset = port_offset
@@ -58,9 +76,9 @@ class ADSBInjector(ManagedProcess):
         self.conn: MAVConnection | None = None
         self.mav = None
 
-        # ZMQ (Logic -> injector)
+        # ZMQ subscriber: ADSBBeacons from Logic (LOGIC_ADSB)
         self.ctx = zmq.Context()
-        self.sub = create_zmq_socket(
+        self.beacon_sub = create_zmq_socket(
             self.ctx,
             zmq.SUB,
             VehPort.LOGIC_ADSB,
@@ -83,25 +101,59 @@ class ADSBInjector(ManagedProcess):
 
     def run(self) -> None:
         """Forward Logic's beacons to ArduPilot until asked to stop."""
+        if self.clock_config is not None:
+            self._run_seeded(self.clock_config)
+            return
         self.connect()
         last_heartbeat = 0.0
         while not self.stopping:
             now = time.time()
-            if now - last_heartbeat > 1.0:
+            if now - last_heartbeat > HEARTBEAT_PERIOD_S:
                 self.send_heartbeat()
                 last_heartbeat = now
             try:
-                beacon: ADSBBeacon = self.sub.recv_pyobj()
+                beacon: ADSBBeacon = self.beacon_sub.recv_pyobj()
                 self.send_adsb_vehicle(beacon)
             except zmq.Again:
                 pass  # recv timeout: re-check `stopping`
         logging.debug("[ADSB] Stopping")
 
+    def _run_seeded(self, clock_config: ClockConfig) -> None:
+        """
+        Forward beacons once per clock step (seeded, reproducible runs).
+
+        Listen before joining the clock: SITL opens SERIAL5 only once the
+        clock runs, which needs this process joined. Its connection is then
+        accepted by the first `drain` after it, at the same step every run.
+        """
+        self.conn = connect(
+            f"tcpin:127.0.0.1:{VehPort.ADSB_SERIAL5 + self.port_offset}",
+            src_sysid=1,
+            src_compid=156,  # MAV_COMP_ID_ADSB
+        )
+        self.mav = self.conn.mav
+        beacons: EpochReceiver[ADSBBeacon] = EpochReceiver(
+            self.beacon_sub, f"ADS-B in {self.sysid}"
+        )
+        beacons.wait_sync(lambda: self.stopping)
+        if self.stopping:
+            return
+        clock = ClockClient(
+            (clock_config["host"], clock_config["port"]),
+            clock_config["pid"],
+            stopping=lambda: self.stopping,
+        )
+        now.install(clock)
+        try:
+            run_stepped(clock, [_ClockedInjector(self, clock, beacons)])
+        finally:
+            clock.close()
+
     def close(self) -> None:
         """Clean up connections."""
         if self.conn:
             self.conn.close()
-        self.sub.close(linger=0)
+        self.beacon_sub.close(linger=0)
         self.ctx.term()
 
     def send_heartbeat(self) -> None:
@@ -145,6 +197,46 @@ class ADSBInjector(ManagedProcess):
         )
 
 
+class _ClockedInjector:
+    """The injector as a `Stepped` component (seeded runs)."""
+
+    def __init__(
+        self,
+        injector: ADSBInjector,
+        clock: ClockClient,
+        beacons: EpochReceiver[ADSBBeacon],
+    ) -> None:
+        self._injector = injector
+        self._clock = clock
+        self._beacons = beacons
+        self._inbox: list[ADSBBeacon] = []
+        self._last_act_us: int | None = None
+        self._last_heartbeat_s: float | None = None
+
+    def drain(self) -> None:
+        """
+        Read the beacons Logic sent in its last ACT; discard SITL's output.
+
+        Reading also accepts SITL's connection once it is there; until then
+        `send_adsb_vehicle` sends nothing, as a receiver with no cable would.
+        """
+        conn = self._injector.conn
+        while conn is not None and conn.recv_match(blocking=False) is not None:
+            pass
+        self._inbox.extend(self._beacons.drain(self._last_act_us))
+
+    def act(self, now_s: float) -> None:
+        """Send the heartbeat when due, then every beacon drained."""
+        last = self._last_heartbeat_s
+        if last is None or now_s - last > HEARTBEAT_PERIOD_S:
+            self._injector.send_heartbeat()
+            self._last_heartbeat_s = now_s
+        inbox, self._inbox = self._inbox, []
+        for beacon in inbox:
+            self._injector.send_adsb_vehicle(beacon)
+        self._last_act_us = self._clock.now_us
+
+
 def main() -> None:
     """Run the ADS-B injector."""
     parser = argparse.ArgumentParser(description="ADS-B injector (Logic-fed)")
@@ -168,6 +260,13 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--clock",
+        type=str,
+        default=None,
+        help="Seeded runs only: the ClockConfig as JSON",
+    )
+
+    parser.add_argument(
         "--verbose",
         type=int,
         required=False,
@@ -186,6 +285,7 @@ def main() -> None:
         sysid=args.sysid,
         baudrate=args.baud,
         port_offset=args.port_offset,
+        clock=json.loads(args.clock) if args.clock else None,
     )
 
     run_process(injector)

@@ -10,11 +10,11 @@ format.
 from __future__ import annotations
 
 import logging
-import time
 from typing import TYPE_CHECKING
 
 from pymavlink import mavutil
 
+from simulator.clock import now
 from simulator.helpers.connections.mavlink.customtypes.mission import MissionLoader
 from simulator.helpers.connections.mavlink.enums import Cmd, MissionResult
 from simulator.planner.action import Action
@@ -125,14 +125,14 @@ class SendMissionCount(Step):
             self.conn.target_system, self.conn.target_component, self._count
         )
         self.mav_manager.send(msg)
-        self._last_sent = time.monotonic()
+        self._last_sent = now.monotonic()
 
     def check_fn(self) -> bool:
         """Return True once ArduPilot requests seq=0; resend MISSION_COUNT if not."""
         if _got_request(state=self.mav_manager.state, seq=0):
             _clear_requests(self.mav_manager.state)
             return True
-        if time.monotonic() - self._last_sent >= self.RESEND_INTERVAL_S:
+        if now.monotonic() - self._last_sent >= self.RESEND_INTERVAL_S:
             self.exec_fn()
         return False
 
@@ -167,7 +167,9 @@ class SendMissionItem(Step):
         last).
         """
         if self._is_last:
-            ack = self.mav_manager.state.wait_for("MISSION_ACK", timeout=5.0)
+            ack = self.mav_manager.state.wait_for(
+                "MISSION_ACK", timeout=now.wait_timeout(5.0)
+            )
             if ack and MissionResult(ack.type) == MissionResult.ACCEPTED:
                 logging.info(f"✅ Vehicle {self.sysid}: Mission successfully loaded!")
                 return True

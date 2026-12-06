@@ -16,11 +16,13 @@ import json
 import logging
 import subprocess
 import time
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from simulator.config import DATA_PATH, PROJECT_ROOT
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from simulator.oracle import Oracle
 
 MANIFEST_PATH = DATA_PATH / "manifest.json"
@@ -33,6 +35,20 @@ class RunOutcome(TypedDict):
     completed: bool | None
     timeout_s: float | None
     wall_time_s: float
+
+
+class ClockManifest(TypedDict):
+    """
+    How a seeded run was clocked: what reproduces it.
+
+    `ardupilot` is `git describe --always --dirty` of the SITL source, since
+    the clock gate lives in the ArduPilot fork.
+    """
+
+    seed: int
+    step_s: float
+    start_time: str | None  # SITL's GPS date/time at launch (ISO 8601)
+    ardupilot: str | None
 
 
 class OracleManifest(TypedDict):
@@ -82,12 +98,13 @@ class RunManifest(TypedDict):
     vehicles: dict[str, VehicleManifest]
     gcss: dict[str, GCSManifest]
     run: RunOutcome | None
+    clock: NotRequired[ClockManifest]  # seeded runs only
 
 
-def _git_commit() -> str | None:
+def _git_commit(args: tuple[str, ...] = ("rev-parse", "HEAD")) -> str | None:
     try:
         out = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            ["git", *args],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -96,6 +113,19 @@ def _git_commit() -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def clock_manifest(
+    seed: int, step_s: float, start_time: datetime | None
+) -> ClockManifest:
+    """Describe a seeded run's clock, with the ArduPilot source it ran on."""
+    describe = ("-C", "ardupilot", "describe", "--always", "--dirty")
+    return {
+        "seed": seed,
+        "step_s": step_s,
+        "start_time": None if start_time is None else start_time.isoformat(),
+        "ardupilot": _git_commit(describe),
+    }
 
 
 def build_manifest(oracle: Oracle, *, visualizer: str, speedup: float) -> RunManifest:

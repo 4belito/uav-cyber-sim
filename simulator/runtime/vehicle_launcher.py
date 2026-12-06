@@ -69,20 +69,21 @@ def launch_vehicle(
         logging.debug(f"MITM proxy for vehicle {sysid} launched (PID {p_mitm.pid})")
         procs[SimProcess.MITM] = p_mitm
 
-    # ADS-B virtual cable
-    p_socat = create_process(
-        veh_config["socat_cmd"],
-        after="exec bash",
-        visible=SimProcess.ADSB_SOCAT in terminals,
-        suppress_output=SimProcess.ADSB_SOCAT in suppress,
-        title=f"ADSB socat: Vehicle {sysid}",
-        new_process_group=True,
-        role=SimProcess.ADSB_SOCAT,
-        sysid=sysid,
-    )
-    logging.debug(f"ADSB socat for vehicle {sysid} launched (PID {p_socat.pid})")
-    procs[SimProcess.ADSB_SOCAT] = p_socat
-    wait_for_pty(f"/tmp/adsb_{sysid}_injector")
+    # ADS-B virtual cable (none in a seeded run: the injector uses TCP)
+    if veh_config["socat_cmd"]:
+        p_socat = create_process(
+            veh_config["socat_cmd"],
+            after="exec bash",
+            visible=SimProcess.ADSB_SOCAT in terminals,
+            suppress_output=SimProcess.ADSB_SOCAT in suppress,
+            title=f"ADSB socat: Vehicle {sysid}",
+            new_process_group=True,
+            role=SimProcess.ADSB_SOCAT,
+            sysid=sysid,
+        )
+        logging.debug(f"ADSB socat for vehicle {sysid} launched (PID {p_socat.pid})")
+        procs[SimProcess.ADSB_SOCAT] = p_socat
+        wait_for_pty(f"/tmp/adsb_{sysid}_injector")
 
     # ADS-B injector
     p_adsb = create_process(

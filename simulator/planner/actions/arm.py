@@ -9,8 +9,8 @@ into mission plans.
 from __future__ import annotations
 
 import logging
-import time
 
+from simulator.clock import now
 from simulator.helpers.connections.mavlink.enums import Cmd, ModeFlag
 from simulator.planner.action import Action
 from simulator.planner.step import Step
@@ -40,7 +40,7 @@ class Arm(Step):
             0,
         )
         self.mav_manager.send(msg)
-        self._last_attempt = time.monotonic()
+        self._last_attempt = now.monotonic()
 
     def exec_fn(self) -> None:
         """Send ARM command to the vehicle."""
@@ -52,7 +52,7 @@ class Arm(Step):
         if hb and hb.base_mode & ModeFlag.SAFETY_ARMED:
             return True
 
-        if time.monotonic() - self._last_attempt >= _RETRY_INTERVAL:
+        if now.monotonic() - self._last_attempt >= _RETRY_INTERVAL:
             ack = self.mav_manager.state.get("COMMAND_ACK")
             if ack is not None and ack.command == Cmd.COMPONENT_ARM_DISARM:
                 logging.debug(
