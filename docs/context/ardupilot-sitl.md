@@ -14,7 +14,8 @@ ArduPilot SITL with `--base-port N` binds **multiple** sequential TCP ports for 
 If any port SITL wants is already held (e.g. a stale Oracle ZMQ socket from another
 kernel on 5765), SITL exits code 1 (`bind failed on port 5765 - Address already in
 use`) right after briefly listening on 5760, so a client sees `EOF on TCP socket`.
-(SERIAL5 is now redirected with `--serial5=uart:`, so SITL no longer binds +5.)
+(SERIAL5 is now redirected with `--serial5=tcpclient:` to the ADS-B injector's
+`ADSB_SERIAL5`, so SITL no longer binds +5.)
 
 How the simulator avoids this today:
 
@@ -336,8 +337,8 @@ and `MAVn_` counts from 1: SERIAL0, 1, 2, 5, 6 → channels 0–4 → `MAV1_`…
 - **SITL's `--param` option is broken in this tree.** Put values in a
   `--defaults` file instead.
 - **A `tcpclient` serial retries every 1 s and blocks SITL meanwhile.** Have
-  the listener up before SITL starts (the seeded ADS-B injector binds
-  `ADSB_SERIAL5` before joining the clock).
+  the listener up before SITL starts (the vehicle launcher waits for the
+  ADS-B injector to listen on `ADSB_SERIAL5` before starting SITL).
 
 > **Confidence:** Confirmed from ArduPilot source and runs, 2026-12-05
 

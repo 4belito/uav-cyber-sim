@@ -30,8 +30,6 @@ class GCSVehicleConfig(TypedDict):
 
     - `ardupilot_cmd` — the ArduPilot SITL binary.
     - `logic_cmd` — `simulator.logic`, the per-vehicle MAVLink proxy / plan runner.
-    - `socat_cmd` — the pty pair bridging SITL's serial to the ADS-B injector;
-      `""` in a seeded run, where the injector reaches SITL over TCP.
     - `adsb_cmd` — `simulator.adsb_injector`, injects nearby traffic.
     - `mitm_cmd` — `simulator.mitm` when a MITM is interposed, else `""`.
 
@@ -47,7 +45,6 @@ class GCSVehicleConfig(TypedDict):
     owner: bool
     ardupilot_cmd: str
     logic_cmd: str
-    socat_cmd: str
     adsb_cmd: str
     mitm: bool
     mitm_cmd: str

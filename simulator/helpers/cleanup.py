@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-import glob
-import os
 import shutil
 import subprocess
 import time
@@ -25,7 +22,6 @@ from simulator.helpers.processes import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
     from pathlib import Path
 
 ALL_FOLDERS = [
@@ -35,21 +31,6 @@ ALL_FOLDERS = [
     RUNTIME_GAZEBO_MODELS,
     RUNTIME_GAZEBO_WORLDS,
 ]
-
-
-def clean_adsb_ptys(sysids: Iterable[int] | None = None) -> None:
-    """
-    Remove socat PTY symlinks (`/tmp/adsb_<sysid>_*`) left by a run.
-
-    `sysids` limits it to those vehicles (a run's own); default: all of them.
-    """
-    if sysids is None:
-        paths = glob.glob("/tmp/adsb_*")
-    else:
-        paths = [p for s in sysids for p in glob.glob(f"/tmp/adsb_{s}_*")]
-    for path in paths:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
 
 
 def del_folder(path: Path):
@@ -136,7 +117,6 @@ def clean(
     stop_registered()
     terminate_marked()
     _free_gazebo_master_port()
-    clean_adsb_ptys()
     for folder in reset_folders + del_folders:
         del_folder(folder)
     for folder in reset_folders:

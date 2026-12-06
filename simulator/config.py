@@ -70,11 +70,11 @@ class VehPort(IntEnum):
      +2  | ARP_SERIAL1   tcp     | SERIAL1 (seeded QGC relay)
      +3  | ARP_SERIAL2   tcp     | SERIAL2
      +4  | LOGIC_RID/zmq tcp     | -
-     +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=uart:
+     +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=tcpclient:
      +6  | LOGIC_CMD     udp     | SERIAL6
      +7  | MITM_TELEM    udp     | SERIAL7
      +8  | MITM_CMD      udp     | SERIAL8
-     +9  | ADSB_SERIAL5  tcp     | - (seeded runs only)
+     +9  | ADSB_SERIAL5  tcp     | -
     ```
 
     Moving one of the ZMQ ports (+1/+4/+5) onto a TCP serial slot, or any of
@@ -90,8 +90,7 @@ class VehPort(IntEnum):
     LOGIC_CMD = 5766  # Command listener (UDP: owner GCS or MITM->LOGIC)
     MITM_TELEM = 5767  # MITM telemetry listener (UDP: LOGIC->MITM->GCS)
     MITM_CMD = 5768  # MITM command listener (UDP: GCS->MITM->LOGIC)
-    # Seeded runs only: SITL's SERIAL5 connects here (`tcpclient`), in place of
-    # the socat PTY relay (an unclocked hop).
+    # SITL's SERIAL5 connects here (`tcpclient`); the ADS-B injector listens.
     ADSB_SERIAL5 = 5769  # ADS-B into ArduPilot (TCP: ADSB->ARP SERIAL5)
 
 

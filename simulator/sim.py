@@ -40,7 +40,7 @@ from simulator.config import (
 )
 from simulator.entities import VehT
 from simulator.external.sitl import resolve_sitl_build
-from simulator.helpers.cleanup import clean_adsb_ptys, reset_run_outputs
+from simulator.helpers.cleanup import reset_run_outputs
 from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.math import connection_id
 from simulator.helpers.processes import (
@@ -138,7 +138,7 @@ class Simulator(Generic[VehT]):
         if terminals is None:
             terminals = []
         if suppress_output is None:
-            suppress_output = [SimProcess.ARDUPILOT, SimProcess.ADSB_SOCAT]
+            suppress_output = [SimProcess.ARDUPILOT]
         self.visualizer = visualizer
         self.oracle = oracle
         self.gra_origin = self.visualizer.gra_origin
@@ -444,7 +444,7 @@ class Simulator(Generic[VehT]):
 
     def _stop_unassigned_vehicles(self) -> None:
         """Stop the processes of vehicles no GCS owns (their missions are over)."""
-        backends = {SimProcess.ARDUPILOT, SimProcess.ADSB_SOCAT}
+        backends = {SimProcess.ARDUPILOT}
         roles = [
             (r, p) for veh in self.unassigned_procs.values() for r, p in veh.items()
         ]
@@ -486,7 +486,6 @@ class Simulator(Generic[VehT]):
         n = stop_registered(owners={os.getpid()})
         self.unassigned_procs.clear()
         terminate_marked(owners={os.getpid()})
-        clean_adsb_ptys(sysids=self.oracle.vehicles)
         logging.info(f"🛑 Simulation stopped ({n} process groups)")
 
     def _launch_unassigned_vehicles(self) -> None:
@@ -659,11 +658,8 @@ class Simulator(Generic[VehT]):
         frame = veh.model(self.visualizer.name)
         firmware = veh.model.firmware
         binary, sitl_model, default_params = resolve_sitl_build(frame, firmware)
-        # Seeded: SERIAL5 reaches the ADS-B injector over TCP (ADSB_SERIAL5),
-        # not through a socat PTY pair.
-        serial5 = f"uart:/tmp/adsb_{sysid}_ardupilot:57600"
-        if self.conductor is not None:
-            serial5 = f"tcpclient:127.0.0.1:{VehPort.ADSB_SERIAL5 + port_offset}"
+        # SERIAL5 connects to the ADS-B injector, which listens on ADSB_SERIAL5.
+        serial5 = f"tcpclient:127.0.0.1:{VehPort.ADSB_SERIAL5 + port_offset}"
         arp_cmd = [
             str(binary),
             "--model",
@@ -685,11 +681,6 @@ class Simulator(Generic[VehT]):
                 default_params + veh.parms + self.visualizer.sitl_param_files(veh)
             ),
         ]
-        socat_cmd = (
-            f"socat -d -d"
-            f" pty,raw,echo=0,link=/tmp/adsb_{sysid}_ardupilot"
-            f" pty,raw,echo=0,link=/tmp/adsb_{sysid}_injector"
-        )
         adsb_clock_arg = ""
         if self.conductor is not None and self.seed is not None:
             # Seeded: SITL joins the clock, with its own sensor-noise seed.
@@ -700,7 +691,6 @@ class Simulator(Generic[VehT]):
                 f"--clock-gate={sitl_gate_arg(gate)}",
                 f"--seed={sitl_seed}",
             ]
-            socat_cmd = ""
             adsb_clock = self._clock_config(vehicle_pid(sysid, VehRole.ADSB))
             adsb_clock_arg = f" --clock '{json.dumps(adsb_clock)}'"
 
@@ -742,7 +732,6 @@ class Simulator(Generic[VehT]):
                 f' --config-path "{logic_config_path}"'
                 f" --verbose {self.verbose}"
             ),
-            "socat_cmd": socat_cmd,
             "adsb_cmd": (
                 f"python3 -m simulator.adsb_injector"
                 f" --sysid {sysid}"

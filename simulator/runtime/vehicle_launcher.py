@@ -3,18 +3,17 @@ Launch the OS processes that make up one simulated vehicle.
 
 Exactly one component owns a vehicle's processes: the first GCS assigned to it,
 or the Simulator itself when the vehicle is monitored by no GCS at all. Both
-call in here so the launch order (MITM -> socat -> ADS-B -> logic -> SITL) is
+call in here so the launch order (MITM -> ADS-B -> logic -> SITL) is
 defined in a single place.
 """
 
 from __future__ import annotations
 
 import logging
-import os
-import time
 from typing import TYPE_CHECKING
 
-from simulator.config import ARDU_LOGS_PATH, ENV_CMD_ARP, ENV_CMD_PYT
+from simulator.config import ARDU_LOGS_PATH, ENV_CMD_ARP, ENV_CMD_PYT, VehPort
+from simulator.helpers.connections.ports import wait_for_port
 from simulator.helpers.processes import SimProcess, create_process
 
 if TYPE_CHECKING:
@@ -26,15 +25,6 @@ if TYPE_CHECKING:
 VehicleProcesses = dict[SimProcess, "Popen[bytes]"]
 
 
-def wait_for_pty(path: str, timeout: float = 3.0) -> None:
-    """Block until socat has created the PTY symlink at `path`."""
-    t0 = time.time()
-    while not os.path.exists(path):
-        if time.time() - t0 > timeout:
-            raise RuntimeError(f"PTY not created: {path}")
-        time.sleep(0.05)
-
-
 def launch_vehicle(
     veh_config: GCSVehicleConfig,
     terminals: Container[SimProcess],
@@ -43,11 +33,13 @@ def launch_vehicle(
     """
     Spawn every process of one vehicle and return them keyed by role.
 
-    Launch order is MITM -> socat -> ADS-B -> logic -> SITL. The MITM goes first
-    so its UDP listeners are bound before Logic and the GCS retarget their
-    senders at it. Each process runs in its own process group and is recorded
-    in the process registry, so `Simulator.stop()` can reach it even though it
-    was launched from a GCS process.
+    Launch order is MITM -> ADS-B -> logic -> SITL. The MITM goes first so its
+    UDP listeners are bound before Logic and the GCS retarget their senders at
+    it. The ADS-B injector must be listening (`ADSB_SERIAL5`) before SITL
+    starts: SITL's SERIAL5 connects to it, and a refused connect would stall
+    SITL for a second per retry. Each process runs in its own process group
+    and is recorded in the process registry, so `Simulator.stop()` can reach
+    it even though it was launched from a GCS process.
     """
     sysid = veh_config["sysid"]
     procs: VehicleProcesses = {}
@@ -69,22 +61,6 @@ def launch_vehicle(
         logging.debug(f"MITM proxy for vehicle {sysid} launched (PID {p_mitm.pid})")
         procs[SimProcess.MITM] = p_mitm
 
-    # ADS-B virtual cable (none in a seeded run: the injector uses TCP)
-    if veh_config["socat_cmd"]:
-        p_socat = create_process(
-            veh_config["socat_cmd"],
-            after="exec bash",
-            visible=SimProcess.ADSB_SOCAT in terminals,
-            suppress_output=SimProcess.ADSB_SOCAT in suppress,
-            title=f"ADSB socat: Vehicle {sysid}",
-            new_process_group=True,
-            role=SimProcess.ADSB_SOCAT,
-            sysid=sysid,
-        )
-        logging.debug(f"ADSB socat for vehicle {sysid} launched (PID {p_socat.pid})")
-        procs[SimProcess.ADSB_SOCAT] = p_socat
-        wait_for_pty(f"/tmp/adsb_{sysid}_injector")
-
     # ADS-B injector
     p_adsb = create_process(
         veh_config["adsb_cmd"],
@@ -99,6 +75,11 @@ def launch_vehicle(
     )
     logging.debug(f"ADSB injector for vehicle {sysid} launched (PID {p_adsb.pid})")
     procs[SimProcess.ADSB_INJECTOR] = p_adsb
+    wait_for_port(
+        VehPort.ADSB_SERIAL5 + veh_config["veh_port_offset"],
+        timeout=0.05,
+        startup_delay=0,
+    )
 
     # Logic
     p_logic = create_process(

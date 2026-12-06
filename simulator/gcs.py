@@ -380,10 +380,10 @@ class GCS(ManagedProcess):
             logging.debug(f"No runtime found for Vehicle {sysid}")
             return
 
-        # Python processes first (they flush in parallel), then SITL and the
-        # ADS-B cable they read from; each call returns as soon as all are gone.
+        # Python processes first (they flush in parallel), then SITL, which
+        # they read from; each call returns as soon as all are gone.
         procs = runtime.processes
-        backends = {SimProcess.ARDUPILOT, SimProcess.ADSB_SOCAT}
+        backends = {SimProcess.ARDUPILOT}
         terminate_groups(p.pid for role, p in procs.items() if role not in backends)
         terminate_groups(p.pid for role, p in procs.items() if role in backends)
         for proc in procs.values():

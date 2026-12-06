@@ -6,13 +6,13 @@ This module behaves like a real ADS-B receiver:
 - subscribes to ADSBBeacon objects published by the vehicle's Logic process
   (ZMQ, `VehPort.LOGIC_ADSB`), which builds them from received Remote IDs
 - converts them to MAVLink ADSB_VEHICLE messages
-- injects them into ArduPilot via a serial port
+- injects them into ArduPilot's SERIAL5, which connects to it over TCP
+  (`VehPort.ADSB_SERIAL5`: the injector listens, SITL is the client)
 
 It does NOT generate traffic and does NOT know about Remote ID.
 
 In a seeded run (`--clock`) it is stepped by the conductor instead: beacons are
-read once per clock step, and SITL's SERIAL5 connects to it over TCP
-(`VehPort.ADSB_SERIAL5`) rather than through the socat PTY pair.
+read once per clock step.
 """
 
 from __future__ import annotations
@@ -62,19 +62,22 @@ class ADSBInjector(ManagedProcess):
     def __init__(
         self,
         sysid: int,
-        baudrate: int,
         port_offset: int,
         clock: ClockConfig | None = None,
     ):
         super().__init__()
         self.sysid = sysid
         self.clock_config = clock
-        self.uart = f"/tmp/adsb_{sysid}_injector"
-        self.baudrate = baudrate
         self.port_offset = port_offset
 
-        self.conn: MAVConnection | None = None
-        self.mav = None
+        # SITL's SERIAL5 connects here (ADSB_SERIAL5); its connection is
+        # accepted on the first read (`drain_sitl`). Until then sends go
+        # nowhere, as from a receiver with no cable plugged in.
+        self.conn: MAVConnection = connect(
+            f"tcpin:127.0.0.1:{VehPort.ADSB_SERIAL5 + port_offset}",
+            src_sysid=1,
+            src_compid=156,  # MAV_COMP_ID_ADSB
+        )
 
         # ZMQ subscriber: ADSBBeacons from Logic (LOGIC_ADSB)
         self.ctx = zmq.Context()
@@ -86,27 +89,19 @@ class ADSBInjector(ManagedProcess):
         )
 
     # Lifecycle
-    def connect(self) -> None:
-        """Open serial connection to ArduPilot."""
-        logging.debug(f"[ADSB] Connecting to {self.uart} @ {self.baudrate} baud")
-
-        self.conn = connect(
-            self.uart,
-            baud=self.baudrate,
-            src_sysid=1,
-            src_compid=156,  # MAV_COMP_ID_ADSB
-        )
-        self.mav = self.conn.mav
-        logging.debug("[ADSB] Connected")
+    def drain_sitl(self) -> None:
+        """Accept SITL's connection if pending; read and discard its output."""
+        while self.conn.recv_match(blocking=False) is not None:
+            pass
 
     def run(self) -> None:
         """Forward Logic's beacons to ArduPilot until asked to stop."""
         if self.clock_config is not None:
             self._run_seeded(self.clock_config)
             return
-        self.connect()
         last_heartbeat = 0.0
         while not self.stopping:
+            self.drain_sitl()
             now = time.time()
             if now - last_heartbeat > HEARTBEAT_PERIOD_S:
                 self.send_heartbeat()
@@ -122,16 +117,10 @@ class ADSBInjector(ManagedProcess):
         """
         Forward beacons once per clock step (seeded, reproducible runs).
 
-        Listen before joining the clock: SITL opens SERIAL5 only once the
-        clock runs, which needs this process joined. Its connection is then
+        The listener is open (since `__init__`) before this joins the clock:
+        SITL opens SERIAL5 only once the clock runs. Its connection is then
         accepted by the first `drain` after it, at the same step every run.
         """
-        self.conn = connect(
-            f"tcpin:127.0.0.1:{VehPort.ADSB_SERIAL5 + self.port_offset}",
-            src_sysid=1,
-            src_compid=156,  # MAV_COMP_ID_ADSB
-        )
-        self.mav = self.conn.mav
         beacons: EpochReceiver[ADSBBeacon] = EpochReceiver(
             self.beacon_sub, f"ADS-B in {self.sysid}"
         )
@@ -151,14 +140,12 @@ class ADSBInjector(ManagedProcess):
 
     def close(self) -> None:
         """Clean up connections."""
-        if self.conn:
-            self.conn.close()
+        self.conn.close()
         self.beacon_sub.close(linger=0)
         self.ctx.term()
 
     def send_heartbeat(self) -> None:
         """Identify as an ADS-B peripheral."""
-        assert self.conn is not None
         send_heartbeat(
             self.conn,
             sys_type=Type.ADSB,
@@ -170,9 +157,7 @@ class ADSBInjector(ManagedProcess):
 
     def send_adsb_vehicle(self, beacon: ADSBBeacon) -> None:
         """Convert ADSBBeacon -> MAVLink ADSB_VEHICLE."""
-        assert self.mav is not None
-
-        self.mav.adsb_vehicle_send(
+        self.conn.mav.adsb_vehicle_send(
             ICAO_address=beacon.icao,
             lat=int(beacon.lat_deg * 1e7),
             lon=int(beacon.lon_deg * 1e7),
@@ -220,9 +205,7 @@ class _ClockedInjector:
         Reading also accepts SITL's connection once it is there; until then
         `send_adsb_vehicle` sends nothing, as a receiver with no cable would.
         """
-        conn = self._injector.conn
-        while conn is not None and conn.recv_match(blocking=False) is not None:
-            pass
+        self._injector.drain_sitl()
         self._inbox.extend(self._beacons.drain(self._last_act_us))
 
     def act(self, now_s: float) -> None:
@@ -245,12 +228,6 @@ def main() -> None:
         type=int,
         required=True,
         help="System ID for the ADS-B injector",
-    )
-    parser.add_argument(
-        "--baud",
-        type=int,
-        default=57600,
-        help="Serial baudrate (default: 57600)",
     )
     parser.add_argument(
         "--port-offset",
@@ -283,7 +260,6 @@ def main() -> None:
 
     injector = ADSBInjector(
         sysid=args.sysid,
-        baudrate=args.baud,
         port_offset=args.port_offset,
         clock=json.loads(args.clock) if args.clock else None,
     )

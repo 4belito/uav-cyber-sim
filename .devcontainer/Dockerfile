@@ -19,7 +19,6 @@ RUN apt-get update && apt-get install --yes --no-install-recommends \
     locales \
     psmisc \
     sudo \
-    socat \
     xterm \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 

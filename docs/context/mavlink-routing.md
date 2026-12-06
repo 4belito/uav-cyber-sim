@@ -22,7 +22,7 @@ The token `ADSB` names the ADS-B injector (it listens on `ADSB_SERIAL5`).
 | `VehPort.LOGIC_CMD` | `5766 + offset` | Command listener: owner GCS or MITM → Logic (UDP) |
 | `VehPort.MITM_TELEM` | `5767 + offset` | MITM telemetry listener — only when MITM enabled |
 | `VehPort.MITM_CMD` | `5768 + offset` | MITM command listener — only when MITM enabled |
-| `VehPort.ADSB_SERIAL5` | `5769 + offset` | ADS-B into SITL SERIAL5 (TCP; injector listens, SITL `tcpclient`) — **seeded runs only**, in place of socat |
+| `VehPort.ADSB_SERIAL5` | `5769 + offset` | ADS-B into SITL SERIAL5 (TCP; injector listens, SITL `tcpclient`) |
 
 > Every `VehPort` now sits inside the vehicle's own one-stride-wide block
 > (`5760 + offset` .. `5769 + offset`), MITM included, so one vehicle's ports can
@@ -44,12 +44,11 @@ slot | ours                  | SITL serial (TCP)
  +2  | ARP_SERIAL1   tcp     | SERIAL1 (seeded QGC relay)
  +3  | ARP_SERIAL2   tcp     | SERIAL2
  +4  | LOGIC_RID/zmq tcp     | -
- +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=uart: (free)
-     |                       |   or tcpclient:ADSB_SERIAL5 (seeded)
+ +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=tcpclient:
  +6  | LOGIC_CMD     udp     | SERIAL6
  +7  | MITM_TELEM    udp     | SERIAL7
  +8  | MITM_CMD      udp     | SERIAL8
- +9  | ADSB_SERIAL5  tcp     | - (seeded runs only)
+ +9  | ADSB_SERIAL5  tcp     | -
 ```
 
 Moving a ZMQ port onto a TCP serial slot, or +6/+7/+8 to a TCP transport, would
@@ -228,8 +227,8 @@ A vehicle may be monitored by **any number of GCSs, including none**
 
 ### Process ownership
 
-The GCS process is what spawns a vehicle's OS processes (SITL, socat, ADS-B
-injector, Logic, MITM), so exactly one component must own each vehicle:
+The GCS process is what spawns a vehicle's OS processes (SITL, ADS-B injector,
+Logic, MITM), so exactly one component must own each vehicle:
 
 - **First GCS in `veh.gcss` owns it.** Its `VehicleConfig["launch"]` is `True`;
   it launches the processes and terminates them when the vehicle finishes.

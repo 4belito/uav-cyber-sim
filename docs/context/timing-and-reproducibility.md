@@ -56,13 +56,11 @@ never changes a result.
 
 ## What a seeded run changes
 
-- **ADS-B into SITL goes over TCP, not socat.** The injector listens on
-  `VehPort.ADSB_SERIAL5`, and SITL's SERIAL5 is a `tcpclient` to it. socat
-  can't join the clock, and it deadlocked startup: SITL opens SERIAL5 only
-  after the clock starts, while the clock waited for the injector, which
-  waited for socat.
 - **Logic, the GCS and the injector are single stepped loops**, not forwarding
-  threads.
+  threads. ADS-B reaches SITL over TCP (`VehPort.ADSB_SERIAL5`) in both
+  modes; a socat PTY pair, used before, could not join the clock and
+  deadlocked seeded startup (SITL opens SERIAL5 only after the clock starts,
+  while the clock waited for the injector, which waited for socat).
 - **GPS date and time are fixed.** SITL takes them from the wall clock at
   launch, which showed up as a `SYSTEM_TIME` difference between same-seed plane
   runs. Seeded runs pass `--start-time` for `SEEDED_START_TIME` (2026-01-01

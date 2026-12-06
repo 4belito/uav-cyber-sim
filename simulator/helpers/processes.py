@@ -43,7 +43,6 @@ class SimProcess(StrEnum):
     ARDUPILOT = "ardupilot"
     LOGIC = "logic"
     GCS = "gcs"
-    ADSB_SOCAT = "adsb_socat"
     ADSB_INJECTOR = "adsb_injector"
     MITM = "mitm"
 
@@ -272,13 +271,12 @@ def terminate_process_group(
     logging.debug(f"process {name} terminated")
 
 
-# Roles whose processes others read from (SITL, the ADS-B serial cable, the
-# visualizers). They are stopped *after* the rest, so Logic/MITM/ADS-B are not
-# left spinning on a dead link while they flush.
+# Roles whose processes others read from (SITL, the visualizers). They are
+# stopped *after* the rest, so Logic/MITM/ADS-B are not left spinning on a
+# dead link while they flush.
 BACKEND_ROLES = frozenset(
     {
         SimProcess.ARDUPILOT,
-        SimProcess.ADSB_SOCAT,
         "gazebo",
         "qgroundcontrol",
     }

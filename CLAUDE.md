@@ -44,9 +44,7 @@ Jupyter notebooks in the root are the primary way to run simulations, numbered b
 
 - **Options.** `clock_step_s` (default 0.01) is the step length and the cost of one hop between processes. `start_time` (a timezone-aware `datetime`) sets the GPS date (default `SEEDED_START_TIME`, 2026-01-01 UTC, when seeded).
 - **Firmware.** Needs the ArduPilot fork flags `--clock-gate`, `--seed` and `--active-serial`.
-- **Differences from free runs:**
-  - ADS-B goes over TCP (`ADSB_SERIAL5`) instead of socat;
-  - QGC is view-only, through a one-way relay on `ARP_SERIAL1`.
+- **Difference from free runs:** QGC is view-only, through a one-way relay on `ARP_SERIAL1`.
 - **Not supported yet:** Gazebo, MITM, the Doppler game, `network_sim`.
 
 Details are in [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md).
@@ -77,7 +75,7 @@ Pylance runs in **strict mode** (`python.analysis.typeCheckingMode: strict` in [
 
 ### Process Model
 
-Each simulated vehicle spawns multiple OS processes, launched in order MITM -> socat -> ADS-B -> Logic -> SITL:
+Each simulated vehicle spawns multiple OS processes, launched in order MITM -> ADS-B -> Logic -> SITL:
 
 - **MITM proxy** (`simulator/mitm.py`, optional): Interposed on the vehicle's GCS<->Logic MAVLink links when the vehicle config enables it; a `MITMStrategy` can inspect, modify, or drop messages
 - **SITL**: ArduPilot software-in-the-loop firmware (TCP port `5760 + offset`)
@@ -102,7 +100,7 @@ Port allocation is managed in [simulator/config.py](simulator/config.py) with pe
 - LOGIC_RID/ORC_RID: `5764`/`5765 + offset`
 - LOGIC_CMD: `5766 + offset`
 - MITM_TELEM/MITM_CMD: `5767`/`5768 + offset` (only used when the MITM proxy is enabled for that vehicle)
-- ADSB_SERIAL5: `5769 + offset` (seeded runs only; ADS-B injector listens, SITL SERIAL5 connects)
+- ADSB_SERIAL5: `5769 + offset` (ADS-B injector listens, SITL SERIAL5 connects over TCP)
 - SimPort: `QGC_TELEM` 14550, `ORC_DONE` 14560, `ORC_CLOCK` 14561 (seeded runs only)
 
 ### Port Naming Rule
@@ -165,14 +163,14 @@ After cloning: `git submodule update --init --recursive`
 
 Detailed architecture notes, confirmed behaviors, known bugs and fixes live in [`docs/context/`](docs/context/):
 
-- [`mavlink-routing.md`](docs/context/mavlink-routing.md) — port map (incl. seeded-only `ORC_CLOCK`/`ADSB_SERIAL5`, QGC relay on `ARP_SERIAL1`), QGC connection model, seeded QGC view-only relay (mission from file, parameter snapshot, why QGC needs both), ArduPilot MissionItemProtocol behavior
+- [`mavlink-routing.md`](docs/context/mavlink-routing.md) — port map (incl. `ADSB_SERIAL5` and seeded-only `ORC_CLOCK`, QGC relay on `ARP_SERIAL1`), QGC connection model, seeded QGC view-only relay (mission from file, parameter snapshot, why QGC needs both), ArduPilot MissionItemProtocol behavior
 - [`mission-planning.md`](docs/context/mission-planning.md) — AutoPlan order, upload protocol (MISSION_COUNT resend, non-blocking steps); GuidedWaypointPlan ArduPlane (PlaneTakeOff/PlaneGoTo/PlaneLand, AUTOLAND_DIR_OFF, origin_heading threading)
 - [`ardupilot-sitl.md`](docs/context/ardupilot-sitl.md) — parm files, Gazebo Zephyr axis alignment, TECS/L1 tuning, plane-zephyr SITL physics model, frame-string routing, JSON model ROMFS gotcha, AUTOLAND parameters (WP_DIST/WP_ALT/DIR_OFF), fork flags (`--clock-gate`/`--seed`/`--active-serial`), active-channel rule, copter stream defaults off SERIAL0 and `MAVn_` numbering, wall-clock GPS date
 - [`copter-iris-sitl.md`](docs/context/copter-iris-sitl.md) — copter-iris frame: iris.json physics, copter-iris.parm, ROMFS auto-rebuild, trajectory equivalence vs gazebo-iris
 - [`gazebo-models.md`](docs/context/gazebo-models.md) — color template system (Jinja2), OGRE material scripts, physics/ardupilot/color_template layout, URI replacement pitfall
 - [`mitm-attacks.md`](docs/context/mitm-attacks.md) — MITM attack taxonomy: strategy classes (passthrough/blackout/intervention/hijack-pursuit/spoof-gcs/cloak-position/ghost-mission), StealthModeMask, and attack-family → notebook map
 - [`rid-localization.md`](docs/context/rid-localization.md) — spoofer localization: Oracle radio channel (RIDFrame, rssi_dbm/doppler_hz), observer RID_RX reports, GCS RIDLocalizer with pluggable estimators (RSSI multilateration, Doppler UKF), TrajectoryPlan, the Doppler game (GamePlan, ObserverGameController, worker-process planning), broadcast-position range quirk, scoring window, SCALE caveat for Doppler
-- [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md) — seeded runs: conductor clock (ADVANCE/DRAIN/ACT, one step per hop), seed derivation, departures, ZMQ epoch marks, ADS-B over `ADSB_SERIAL5`, fixed GPS start time, logger arming fix, unsupported scenarios, free-mode Oracle noise caveat, speed, how reproducibility is verified
+- [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md) — seeded runs: conductor clock (ADVANCE/DRAIN/ACT, one step per hop), seed derivation, departures, ZMQ epoch marks, fixed GPS start time, logger arming fix, unsupported scenarios, free-mode Oracle noise caveat, speed, how reproducibility is verified
 - [`known-issues.md`](docs/context/known-issues.md) — open, experimentally reproduced issues only (fixed ones are removed; their lessons live in the topical files)
 
 When a session uncovers something non-obvious worth preserving here — a bug's root cause, a subtle hardware/firmware/simulator behavior, a workaround for a specific issue — proactively ask the user for permission to add or update the relevant `docs/context/*.md` file before ending the task. Don't update these files silently or without being asked.

@@ -6,10 +6,9 @@ LOG_BACKEND_TYPE 0
 
 # ===============================
 # Serial Port Configuration
-# (for ADS-B input via virtual serial)
+# (ADS-B input: SERIAL5 connects to the injector over TCP, ADSB_SERIAL5)
 # ===============================
 SERIAL5_PROTOCOL 2
-SERIAL5_BAUD 57
 
 # ===============================
 # Serial Port Configuration
