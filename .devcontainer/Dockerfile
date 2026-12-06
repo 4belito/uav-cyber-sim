@@ -114,9 +114,11 @@ WORKDIR /home/ubuntu/uav-cyber-sim
 # =========================
 # QGroundControl
 # =========================
-# We place it in the repo folder so it persists and is easy to find
+# We place it in the repo folder so it persists and is easy to find.
+# QGC v4.4.0 rebuilt without its "New Version Available" and "Connected to
+# Vehicle N" dialogs (tools/qgc/build_qgc_appimage.sh).
 RUN mkdir -p QGroundControl && \
-    wget https://github.com/mavlink/qgroundcontrol/releases/download/v4.4.0/QGroundControl.AppImage \
+    wget https://github.com/4belito/uav-cyber-sim/releases/download/qgc-v4.4.0-uav/QGroundControl.AppImage \
     -O QGroundControl/QGroundControl.AppImage && \
     chmod +x QGroundControl/QGroundControl.AppImage && \
     # Standard Linux config path (stays in home)

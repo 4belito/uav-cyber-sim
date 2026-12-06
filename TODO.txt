@@ -18,7 +18,7 @@ TODO:
   Afterwards isinstance works and most casts can go. Also enables MAVLink 2
   message signing: a defense to test against the MITM/spoofing attacks.
   Needs a regression pass over all notebooks (MITM strategies handle raw bytes).
-
+- check how collision avoidance works with plane
 
 The gap actually worth closing
 Given this project's whole point is GCS spoofing / MITM / blackout — you don't emit a GCS HEARTBEAT, so ArduPilot's GCS failsafe (FS_GCS_ENABLE, FS_GCS_TIMEOUT, SYSID_MYGCS) is dormant. Your blackout MITM drops the GCS→vehicle link and nothing happens, because there was no heartbeat to sever. That's a missing attack surface, not just a fidelity nit.

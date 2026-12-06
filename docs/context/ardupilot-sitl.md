@@ -198,6 +198,11 @@ The `gazebo-zephyr` frame has `external: True` in `vehicleinfo.py` — requires 
 
 > **Confidence:** Confirmed from repo (`vehicleinfo.py`)
 
+As with `copter-iris`, a seeded run with `plane-zephyr` (NoVis/QGC) and one
+with `gazebo-zephyr` (Gazebo) are reproducible each, but are different
+datasets for the same seed (`timing-and-reproducibility.md`, "Same seed,
+different visualizers").
+
 ## Frame-String Routing: How SITL Selects the Physics Model
 
 `SITL_cmdline.cpp` uses **prefix matching** (`strncasecmp(name, model_str, strlen(name))`) against its model table:

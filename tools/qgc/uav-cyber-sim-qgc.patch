@@ -1,0 +1,29 @@
+diff --git a/src/QGCApplication.cc b/src/QGCApplication.cc
+index 7992ed0..8442f36 100644
+--- a/src/QGCApplication.cc
++++ b/src/QGCApplication.cc
+@@ -827,6 +827,8 @@ bool QGCApplication::isInternetAvailable()
+ 
+ void QGCApplication::_checkForNewVersion()
+ {
++    // uav-cyber-sim: no "New Version Available" dialog; the simulator pins QGC.
++    return;
+     if (!_runningUnitTests) {
+         if (_parseVersionText(applicationVersion(), _majorVersion, _minorVersion, _buildVersion)) {
+             QString versionCheckFile = toolbox()->corePlugin()->stableVersionCheckFileUrl();
+diff --git a/src/Vehicle/MultiVehicleManager.cc b/src/Vehicle/MultiVehicleManager.cc
+index 1334d11..a120dfb 100644
+--- a/src/Vehicle/MultiVehicleManager.cc
++++ b/src/Vehicle/MultiVehicleManager.cc
+@@ -144,9 +144,8 @@ void MultiVehicleManager::_vehicleHeartbeatInfo(LinkInterface* link, int vehicle
+ 
+     emit vehicleAdded(vehicle);
+ 
+-    if (_vehicles.count() > 1) {
+-        qgcApp()->showAppMessage(tr("Connected to Vehicle %1").arg(vehicleId));
+-    } else {
++    // uav-cyber-sim: no modal "Connected to Vehicle N" dialog per extra vehicle.
++    if (_vehicles.count() == 1) {
+         setActiveVehicle(vehicle);
+     }
+ 

@@ -108,6 +108,11 @@ Remaining differences are fundamental simulation gaps (not fixable by parameters
 2. **Waypoint timing drift**: same motor response difference (same pattern as plane-zephyr)
 3. **Altitude/xtrack**: essentially identical
 
+**Seeded runs.** This closeness is why a seeded NoVis/QGC run and a seeded
+Gazebo run look the same when plotted. They are different datasets: the same
+seed is reproducible within each physics, never across them (see
+`timing-and-reproducibility.md`, "Same seed, different visualizers").
+
 ## eeprom.bin Cache
 
 Same rule as for plane: delete after changing `.parm` files:

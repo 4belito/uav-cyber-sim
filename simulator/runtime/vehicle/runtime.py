@@ -62,9 +62,7 @@ class VehicleRuntime:
             data_logger=self.data_logger,
             spoof=spoof,
             on_reception=(
-                self.mavlink.report_rid_rx
-                if report_rid_rx_enabled
-                else None
+                self.mavlink.report_rid_rx if report_rid_rx_enabled else None
             ),
         )
         self.gcs_commands = GCSCommandForwarder(

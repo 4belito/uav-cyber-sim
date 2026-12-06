@@ -44,7 +44,9 @@ Jupyter notebooks in the root are the primary way to run simulations, numbered b
 
 - **Options.** `clock_step_s` (default 0.01) is the step length and the cost of one hop between processes. `start_time` (a timezone-aware `datetime`) sets the GPS date (default `SEEDED_START_TIME`, 2026-01-01 UTC, when seeded).
 - **Firmware.** Needs the ArduPilot fork flags `--clock-gate`, `--seed` and `--active-serial`.
-- **Not supported yet:** Gazebo, MITM, the Doppler game, `network_sim`.
+- **Gazebo.** Supported: SITL's gate also holds the world through the `ArduPilotPlugin`'s strict lockstep (`<lockstep>1</lockstep>`, set at runtime), and the plugin computes the IMU itself. Needs the rebuilt plugin installed (`cd ardupilot_gazebo/build && make && sudo make install`). Data is reproducible, but not the same as ArduPilot-physics data.
+- **Same seed across visualizers.** NoVis and QGC give bit-identical data (QGC only watches). Gazebo flies the vehicles with its own physics (`gazebo-iris`/`gazebo-zephyr` vs `copter-iris`/`plane-zephyr`), so its data is reproducible but a different dataset; plots look alike because the headless models were tuned to match.
+- **Not supported yet:** MITM, the Doppler game, `network_sim`.
 
 Details are in [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md).
 
@@ -149,7 +151,7 @@ Two coordinate representations (see [simulator/helpers/coordinates.py](simulator
 
 ### Visualizers
 
-Abstract `Visualizer` base in [simulator/visualizer/visualizer.py](simulator/visualizer/visualizer.py), with three backends in [simulator/visualizer/](simulator/visualizer/): `gazebo/`, `QGroundControl/`, `novisualizer/`. QGC is view-only in every run: a one-way relay (`QGroundControl/relay.py`) carries each SITL's SERIAL1 (`ARP_SERIAL1`) to QGC and drops whatever QGC sends. Gazebo models and worlds are generated at runtime into `runtime_models/` and `runtime_worlds/`.
+Abstract `Visualizer` base in [simulator/visualizer/visualizer.py](simulator/visualizer/visualizer.py), with three backends in [simulator/visualizer/](simulator/visualizer/): `gazebo/`, `QGroundControl/`, `novisualizer/`. QGC is view-only in every run: a one-way relay (`QGroundControl/relay.py`) carries each SITL's SERIAL1 (`ARP_SERIAL1`) to QGC and drops whatever QGC sends. The QGC binary (`QGroundControl/QGroundControl.AppImage`) is v4.4.0 rebuilt without its "New Version Available" and "Connected to Vehicle N" dialogs: the `qgc-v4.4.0-uav` GitHub release, built by `tools/qgc/build_qgc_appimage.sh`. Gazebo models and worlds are generated at runtime into `runtime_models/` and `runtime_worlds/`.
 
 ## Submodules
 
@@ -169,7 +171,7 @@ Detailed architecture notes, confirmed behaviors, known bugs and fixes live in [
 - [`gazebo-models.md`](docs/context/gazebo-models.md) — color template system (Jinja2), OGRE material scripts, physics/ardupilot/color_template layout, URI replacement pitfall
 - [`mitm-attacks.md`](docs/context/mitm-attacks.md) — MITM attack taxonomy: strategy classes (passthrough/blackout/intervention/hijack-pursuit/spoof-gcs/cloak-position/ghost-mission), StealthModeMask, and attack-family → notebook map
 - [`rid-localization.md`](docs/context/rid-localization.md) — spoofer localization: Oracle radio channel (RIDFrame, rssi_dbm/doppler_hz), observer RID_RX reports, GCS RIDLocalizer with pluggable estimators (RSSI multilateration, Doppler UKF), TrajectoryPlan, the Doppler game (GamePlan, ObserverGameController, worker-process planning), broadcast-position range quirk, scoring window, SCALE caveat for Doppler
-- [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md) — seeded runs: conductor clock (ADVANCE/DRAIN/ACT, one step per hop), seed derivation, departures, ZMQ epoch marks, fixed GPS start time, logger arming fix, unsupported scenarios, free-mode Oracle noise caveat, speed, how reproducibility is verified
+- [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md) — seeded runs: conductor clock (ADVANCE/DRAIN/ACT, one step per hop), seed derivation, departures, ZMQ epoch marks, fixed GPS start time, logger arming fix, Gazebo (transitive gating through plugin lockstep, world `<sim_time>` origin, release on departure, plugin-side IMU), same seed across visualizers (NoVis = QGC ≠ Gazebo), unsupported scenarios, free-mode Oracle noise caveat, speed, how reproducibility is verified
 - [`known-issues.md`](docs/context/known-issues.md) — open, experimentally reproduced issues only (fixed ones are removed; their lessons live in the topical files)
 
 When a session uncovers something non-obvious worth preserving here — a bug's root cause, a subtle hardware/firmware/simulator behavior, a workaround for a specific issue — proactively ask the user for permission to add or update the relevant `docs/context/*.md` file before ending the task. Don't update these files silently or without being asked.

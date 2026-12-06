@@ -9,6 +9,7 @@ from simulator.entities import SimVehicle, VehT
 
 if TYPE_CHECKING:
     from simulator.helpers.coordinates import GRAPose
+    from simulator.runtime.manifest import VisualizerClockManifest
 
 
 class Visualizer(ABC, Generic[VehT]):
@@ -17,6 +18,33 @@ class Visualizer(ABC, Generic[VehT]):
     def __init__(self, gra_origin: GRAPose) -> None:
         self.gra_origin = gra_origin
         self.vehicles: dict[int, VehT] = {}
+        # Set by `configure_seeded` before `launch` in a seeded run only.
+        self.seed: int | None = None
+        self.clock_step_s: float | None = None
+
+    def configure_seeded(self, seed: int, clock_step_s: float) -> None:
+        """
+        Prepare a seeded (reproducible) run; called before `launch`.
+
+        `seed` seeds the visualizer's own randomness, `clock_step_s` is the
+        conductor's step. A visualizer that simulates nothing ignores both.
+        """
+        self.seed = seed
+        self.clock_step_s = clock_step_s
+
+    @property
+    def shares_physics(self) -> bool:
+        """
+        Whether the vehicles fly in one simulated world this visualizer runs.
+
+        In a seeded run every SITL then gates that world, so one that leaves
+        must be let go at once (`ClockSettings.stop_departed_simulators`).
+        """
+        return False
+
+    def clock_manifest(self) -> VisualizerClockManifest | None:
+        """Describe how this visualizer joined a seeded run's clock, if it did."""
+        return None
 
     @property
     @abstractmethod

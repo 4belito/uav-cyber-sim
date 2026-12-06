@@ -68,6 +68,7 @@ if TYPE_CHECKING:
 # Keys of the streams derived from a seeded run's master seed (`derive_seed`).
 _SITL_SEED_KEY = 1  # + sysid: each SITL's sensor noise
 _NOISE_SEED_KEY = 2  # the Oracle's Remote ID channel noise
+_VISUALIZER_SEED_KEY = 3  # a simulating visualizer's own randomness (Gazebo)
 
 # Seeded runs' default SITL start time. Without `--start-time` SITL takes its
 # GPS date and time from the host clock at launch, so same-seed runs would
@@ -122,8 +123,11 @@ class Simulator(Generic[VehT]):
         same data, however loaded the host is and whatever `speedup`. Every
         process then follows one shared sim clock (`simulator.clock`), stepped
         `clock_step_s` at a time — each message between two processes takes
-        exactly one step — and the seed sets ArduPilot's sensor noise and the
-        Oracle's channel noise. `None` (the default) runs free, on the wall
+        exactly one step — and the seed sets ArduPilot's sensor noise, the
+        Oracle's channel noise and, with Gazebo, Gazebo's own random numbers
+        (Gazebo's world then steps only as the gated SITLs let it; the data is
+        reproducible, but differs from ArduPilot-physics data for the same
+        seed). `None` (the default) runs free, on the wall
         clock, exactly as before. `speedup` only paces a seeded run.
 
         `start_time` is the date and time the vehicles' GPS reports at launch,
@@ -214,6 +218,11 @@ class Simulator(Generic[VehT]):
             self.conductor = self._open_conductor()
         self._save_logic_configs()
         self._save_gcs_configs()
+        if self.seed is not None:
+            self.visualizer.configure_seeded(
+                derive_seed(self.seed, _VISUALIZER_SEED_KEY),
+                self.clock_step_us / 1e6,
+            )
         self.visualizer.launch(port_offsets_dict)
         self._launch_gcses()
         self._launch_unassigned_vehicles()
@@ -236,7 +245,10 @@ class Simulator(Generic[VehT]):
         )
         if self.seed is not None:
             self.manifest["clock"] = clock_manifest(
-                self.seed, self.clock_step_us / 1e6, self.start_time
+                self.seed,
+                self.clock_step_us / 1e6,
+                self.start_time,
+                self.visualizer.clock_manifest(),
             )
         write_manifest(self.manifest)
 
@@ -248,8 +260,6 @@ class Simulator(Generic[VehT]):
         from simulator.planner.plans.game import GamePlan
 
         unsupported: list[str] = []
-        if self.visualizer.name == "Gazebo":
-            unsupported.append("the Gazebo visualizer (no Gazebo clock gate yet)")
         if self.oracle.network_sim:
             unsupported.append("Oracle(network_sim=True)")
         for sysid, veh in sorted(self.oracle.vehicles.items()):
@@ -274,7 +284,11 @@ class Simulator(Generic[VehT]):
             expected.update(vehicle_participants(sysid))
         for pid in gcs_pids(self.oracle.gcss).values():
             expected[pid] = Role.SOFTWARE
-        settings = ClockSettings(step_us=self.clock_step_us, speedup=self.speedup)
+        settings = ClockSettings(
+            step_us=self.clock_step_us,
+            speedup=self.speedup,
+            stop_departed_simulators=self.visualizer.shares_physics,
+        )
         conductor = Conductor(
             expected,
             port=SimPort.ORC_CLOCK + self.orc_port_offset,

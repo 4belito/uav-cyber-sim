@@ -49,6 +49,21 @@ class ClockManifest(TypedDict):
     step_s: float
     start_time: str | None  # SITL's GPS date/time at launch (ISO 8601)
     ardupilot: str | None
+    visualizer: NotRequired[VisualizerClockManifest]  # only one that simulates
+
+
+class VisualizerClockManifest(TypedDict):
+    """
+    How a simulating visualizer (Gazebo) ran under a seeded run's clock.
+
+    `source` is `git describe --always --dirty` of its plugin source (for
+    Gazebo, the ardupilot_gazebo fork with the strict-lockstep plugin).
+    """
+
+    name: str
+    seed: int
+    physics_step_s: float
+    source: str | None
 
 
 class OracleManifest(TypedDict):
@@ -115,17 +130,27 @@ def _git_commit(args: tuple[str, ...] = ("rev-parse", "HEAD")) -> str | None:
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
+def git_describe(submodule: str) -> str | None:
+    """Return `git describe --always --dirty` of a submodule of this repo."""
+    return _git_commit(("-C", submodule, "describe", "--always", "--dirty"))
+
+
 def clock_manifest(
-    seed: int, step_s: float, start_time: datetime | None
+    seed: int,
+    step_s: float,
+    start_time: datetime | None,
+    visualizer: VisualizerClockManifest | None = None,
 ) -> ClockManifest:
     """Describe a seeded run's clock, with the ArduPilot source it ran on."""
-    describe = ("-C", "ardupilot", "describe", "--always", "--dirty")
-    return {
+    manifest: ClockManifest = {
         "seed": seed,
         "step_s": step_s,
         "start_time": None if start_time is None else start_time.isoformat(),
-        "ardupilot": _git_commit(describe),
+        "ardupilot": git_describe("ardupilot"),
     }
+    if visualizer is not None:
+        manifest["visualizer"] = visualizer
+    return manifest
 
 
 def build_manifest(oracle: Oracle, *, visualizer: str, speedup: float) -> RunManifest:

@@ -10,8 +10,9 @@ eeprom.bin
 **/eeprom.bin
 eeprom*.bin
 
-# QGroundControl AppImage
-QGroundControl/QGroundControl.AppImage
+# QGroundControl AppImage (and tools/qgc/build_qgc_appimage.sh's work folder)
+QGroundControl/QGroundControl.AppImage*
+.qgc-build/
 
 # Jupyter notebook autosaves
 .ipynb_checkpoints/

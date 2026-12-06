@@ -35,8 +35,14 @@ from simulator.entities.simvehicle import SimVehicle, Vehicle
 from simulator.helpers.coordinates import XYZRPY, ENUPose, GRAPose
 from simulator.helpers.math import heading_to_yaw
 from simulator.helpers.processes import create_process
+from simulator.runtime.manifest import VisualizerClockManifest, git_describe
 from simulator.visualizer.gazebo.preview import GazMarker, GazMarkers, show_markers
 from simulator.visualizer.visualizer import Visualizer
+
+# Gazebo's physics step when a world sets no <max_step_size>.
+_DEFAULT_STEP_S = 0.001
+# A string only an ArduPilotPlugin built with strict lockstep contains.
+_LOCKSTEP_PLUGIN_MARK = b"strict lockstep: every step waits for ArduPilot"
 
 Trace = tuple[
     list[float], list[float], list[float], list[float], list[float], list[str]
@@ -84,11 +90,17 @@ class Gazebo(Visualizer[GazVehicle]):
         self.markers: GazMarkers = []
         self.show_localization = show_localization
         self.show_localization_ranges = show_localization_ranges
+        self.physics_step_s = _DEFAULT_STEP_S  # read from the world at launch
 
     @property
     def name(self) -> str:
         """Name of the visualizer."""
         return "Gazebo"
+
+    @property
+    def shares_physics(self) -> bool:
+        """Gazebo simulates every vehicle in one world."""
+        return True
 
     def gra_home(self, vehicle: SimVehicle) -> GRAPose:
         """Return the home position for a given Vehicle."""
@@ -101,11 +113,18 @@ class Gazebo(Visualizer[GazVehicle]):
         )
         updated_world = self._update_world(self.world_path)
 
+        # Seeded: --lockstep updates sensors (the IMU ArduPilot reads) in step
+        # with physics instead of in their own thread, and --seed fixes
+        # Gazebo's random numbers. Its time is held by the plugins' lockstep.
+        seeded_args = "" if self.seed is None else f"--lockstep --seed {self.seed} "
+        env = self._build_gazebo_env()
+        if self.seed is not None:
+            self._check_lockstep_plugin(env["GAZEBO_PLUGIN_PATH"])
         create_process(
-            f"gazebo {updated_world}",
+            f"gazebo {seeded_args}{updated_world}",
             visible=False,
             suppress_output=True,
-            env=self._build_gazebo_env(),
+            env=env,
             # Own process group, so a Jupyter-kernel interrupt doesn't kill the
             # Gazebo window; Simulator.stop()/clean() tear it down explicitly.
             new_process_group=True,
@@ -114,6 +133,37 @@ class Gazebo(Visualizer[GazVehicle]):
         logging.info(
             "🖥️  Gazebo launched for realistic simulation and 3D visualization."
         )
+
+    @staticmethod
+    def _check_lockstep_plugin(plugin_path: str) -> None:
+        """
+        Refuse a seeded run if Gazebo would load a plugin without strict lockstep.
+
+        An older libArduPilotPlugin.so ignores `<lockstep>` and lets the world
+        run on the wall clock, so the run would only look reproducible.
+        """
+        for folder in plugin_path.split(":"):
+            lib = Path(folder) / "libArduPilotPlugin.so"
+            if lib.is_file():  # the first one on the path is the one loaded
+                if _LOCKSTEP_PLUGIN_MARK in lib.read_bytes():
+                    return
+                raise RuntimeError(
+                    f"{lib} has no strict lockstep, which a seeded Gazebo run "
+                    "needs: rebuild and install ardupilot_gazebo "
+                    "(cd ardupilot_gazebo/build && make && sudo make install)."
+                )
+        raise RuntimeError(f"libArduPilotPlugin.so not found in {plugin_path}")
+
+    def clock_manifest(self) -> VisualizerClockManifest | None:
+        """Describe Gazebo's part in a seeded run (None in a free run)."""
+        if self.seed is None:
+            return None
+        return {
+            "name": self.name,
+            "seed": self.seed,
+            "physics_step_s": self.physics_step_s,
+            "source": git_describe("ardupilot_gazebo"),
+        }
 
     def preview(
         self,
@@ -247,6 +297,14 @@ class Gazebo(Visualizer[GazVehicle]):
                 f"<fdm_port_out>{port_out}</fdm_port_out>",
                 sdf,
             )
+            if self.seed is not None:
+                # Seeded: every physics step waits for this vehicle's SITL, so
+                # the world only moves on the conductor's clock.
+                sdf = re.sub(
+                    r"(<fdm_port_out>\d+</fdm_port_out>)",
+                    r"\1\n      <lockstep>1</lockstep>",
+                    sdf,
+                )
 
             with open(sdf_path, "w", encoding="utf-8") as f:
                 f.write(sdf)
@@ -261,11 +319,33 @@ class Gazebo(Visualizer[GazVehicle]):
         if world_elem is None:
             raise ValueError("Could not find 'world' element in the XML.")
 
+        self._read_physics(world_elem)
         self._add_markers_elements(world_elem)
         self._add_vehicle_elements(world_elem)
 
         tree.write(out_path)
         return out_path
+
+    def _read_physics(self, world_elem: ET.Element) -> None:
+        """Read the physics step; in a seeded run, let the conductor pace."""
+        physics = world_elem.find("physics")
+        step = None if physics is None else physics.findtext("max_step_size")
+        self.physics_step_s = _DEFAULT_STEP_S if step is None else float(step)
+        if self.seed is None or physics is None:
+            return
+        # Pacing only (never results): a throttled world would slow the run
+        # below the conductor's `speedup`; 0 runs as fast as the gate allows.
+        rate = physics.find("real_time_update_rate")
+        if rate is not None and float(rate.text or "0") > 0:
+            rate.text = "0"
+        if self.clock_step_s is not None:
+            steps = self.clock_step_s / self.physics_step_s
+            if abs(steps - round(steps)) > 1e-9:
+                logging.warning(
+                    f"Gazebo step {self.physics_step_s:g} s does not divide the "
+                    f"clock step {self.clock_step_s:g} s: each clock step then "
+                    "ends up to one physics step late (still reproducible)."
+                )
 
     def _add_markers_elements(self, world_elem: ET.Element):
         for mark in self.markers:

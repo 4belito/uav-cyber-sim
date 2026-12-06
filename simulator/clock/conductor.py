@@ -49,6 +49,9 @@ class ClockSettings:
     * `join_timeout_s` — wall seconds to wait for every participant's HELLO.
     * `stall_timeout_s` — wall seconds a phase may wait on a participant.
     * `resend_s` — wall seconds before an unanswered GRANT is sent again.
+    * `stop_departed_simulators` — send a SIMULATOR participant STOP as soon as
+      it leaves, not only at the end of the run. Needed when simulators share
+      one world (Gazebo): a SITL left at its gate would hold that world.
     """
 
     step_us: int = 10_000
@@ -56,6 +59,7 @@ class ClockSettings:
     join_timeout_s: float = 120.0
     stall_timeout_s: float = 30.0
     resend_s: float = 0.5
+    stop_departed_simulators: bool = False
 
     def __post_init__(self) -> None:
         if self.step_us <= 0:
@@ -105,6 +109,14 @@ class Conductor:
         self._active.pop(pid, None)
         if pid not in self._departed:
             self._departed.append(pid)
+            if (
+                self.settings.stop_departed_simulators
+                and self._expected.get(pid) is Role.SIMULATOR
+            ):
+                # Its time no longer matters: let it go. A Gazebo SITL then
+                # releases its lockstep plugin, which would else hold the
+                # shared world (an evicted SITL sits at its gate).
+                self._send(ClockMsg(Kind.STOP, pid=0, time_us=self._now_us), pid)
 
     def _answer_departed(self, start: int, addr: tuple[str, int]) -> None:
         """Send `addr` every departure from index `start` on (`ASK_DEPARTED`)."""

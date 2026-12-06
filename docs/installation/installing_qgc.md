@@ -23,14 +23,20 @@ sudo usermod -a -G dialout $USER
 sudo apt-get remove modemmanager
 ```
 
-Download QGroundControl.AppImage 
+Download the simulator's QGroundControl into the repo's `QGroundControl/` folder,
+where the simulator looks for it (`QGC_PATH` in `simulator/config.py`). It is QGC
+v4.4.0 rebuilt without two modal dialogs that get in the way of simulations:
+"New Version Available" and "Connected to Vehicle N" (one per extra vehicle).
+The patch and the build script are in `tools/qgc/`.
 ```
-wget https://s3-us-west-2.amazonaws.com/qgroundcontrol/latest/QGroundControl.AppImage
+mkdir -p QGroundControl
+wget https://github.com/4belito/uav-cyber-sim/releases/download/qgc-v4.4.0-uav/QGroundControl.AppImage \
+    -O QGroundControl/QGroundControl.AppImage
 ```
 Change permissions and run 
 ```
-chmod +x ./QGroundControl.AppImage 
-./QGroundControl.AppImage  (or double click)
+chmod +x QGroundControl/QGroundControl.AppImage
+./QGroundControl/QGroundControl.AppImage  (or double click)
 ```
 
 ## Run SITL and connect with Q Ground
