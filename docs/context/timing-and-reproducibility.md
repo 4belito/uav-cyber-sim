@@ -66,7 +66,6 @@ never changes a result.
   UTC). `Simulator(start_time=datetime(..., tzinfo=UTC))` overrides it, also in
   free runs. A datetime without a timezone is rejected, since it would mean a
   different instant on each machine.
-- **QGC is view-only.** See `mavlink-routing.md`, "QGC view-only relay".
 - **The run manifest records it.** `simulator/data/manifest.json` gets a
   `clock` section with `seed`, `step_s`, `start_time` (ISO 8601) and the ArduPilot
   revision.
@@ -92,8 +91,8 @@ All are SITL-only and inactive without their flag:
 - `--active-serial N` (`SIM_ActiveSerials`, see `ardupilot-sitl.md`);
 - the logger arming fix (below).
 
-`Simulator._require_fork_options` checks a seeded run's binary for the flags
-and fails early on a stale build.
+A SITL binary built before these patches (stale build, or stock ArduPilot)
+rejects the flags and exits at launch: rebuild from the submodule.
 
 ### Logger open at arming was a hidden wall-clock dependency
 

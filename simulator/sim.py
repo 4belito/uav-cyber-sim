@@ -9,11 +9,9 @@ import json
 import logging
 import os
 import socket
-import subprocess
 import time
 from contextlib import ExitStack
 from datetime import UTC, datetime
-from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Generic
 
 from simulator.clock import ClockSettings, Conductor, Role
@@ -61,7 +59,6 @@ from simulator.runtime.vehicle_launcher import launch_vehicle
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Sequence
-    from pathlib import Path
     from subprocess import Popen
 
     from simulator.configs import GCSConfig, GCSVehicleConfig, LogicConfig
@@ -189,11 +186,6 @@ class Simulator(Generic[VehT]):
         """
         if self.seed is not None:
             self._check_seeded_scenario()
-        from simulator.visualizer.QGroundControl.qgc import QGC
-
-        if isinstance(self.visualizer, QGC):
-            # Seeded: QGC only watches, through a one-way relay (no SITL input).
-            self.visualizer.read_only = self.seed is not None
         self._prepare_run()
         orc_ports = [SimPort.ORC_DONE]
         veh_ports = self.veh_base_ports
@@ -684,7 +676,6 @@ class Simulator(Generic[VehT]):
         adsb_clock_arg = ""
         if self.conductor is not None and self.seed is not None:
             # Seeded: SITL joins the clock, with its own sensor-noise seed.
-            _require_fork_options(binary)
             gate = self._clock_config(vehicle_pid(sysid, VehRole.SITL))
             sitl_seed = derive_seed(self.seed, _SITL_SEED_KEY, sysid)
             arp_cmd += [
@@ -743,27 +734,3 @@ class Simulator(Generic[VehT]):
             "mitm_cmd": mitm_cmd,
         }
         return veh_config
-
-
-@cache
-def _require_fork_options(binary: Path) -> None:
-    """
-    Fail early if a SITL binary predates the fork's seeded-run options.
-
-    `--clock-gate` (every seeded run) and `--active-serial` (QGC view-only)
-    come from the same ArduPilot fork patch, so both are checked together.
-    """
-    try:
-        out = subprocess.run(
-            [str(binary), "--help"], capture_output=True, text=True, timeout=10
-        )
-        usage = out.stdout + out.stderr
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"Cannot run SITL binary {binary}: {exc}") from exc
-    missing = [opt for opt in ("--clock-gate", "--active-serial") if opt not in usage]
-    if missing:
-        raise RuntimeError(
-            f"{binary} has no {', '.join(missing)} option, which a seeded run "
-            "needs: rebuild it from the ArduPilot fork (e.g. `./waf build "
-            "--target bin/arducopter` in ardupilot/)."
-        )

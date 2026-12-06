@@ -1,10 +1,11 @@
 """
-One-way MAVLink relay from SITL to QGroundControl, for seeded runs.
+One-way MAVLink relay from SITL to QGroundControl.
 
-In a seeded (reproducible) run QGroundControl may only watch. Each vehicle's
-SITL keeps its SERIAL1 as a TCP listener (`ARP_SERIAL1`); this relay
-reads it and forwards every whole MAVLink packet to QGC as one UDP datagram,
-from one socket per vehicle, like SITL's own `udpclient` link would.
+QGroundControl only watches, so nothing it does can change a run (and a seeded
+run stays reproducible). Each vehicle's SITL keeps its SERIAL1 as a TCP listener
+(`ARP_SERIAL1`); this relay reads it and forwards every whole MAVLink packet to
+QGC as one UDP datagram, from one socket per vehicle, as a SITL `udpclient`
+link would.
 
 Nothing is ever written back to SITL: whatever QGC sends (heartbeats, stream,
 parameter and mission requests, commands) is dropped, so QGC cannot change

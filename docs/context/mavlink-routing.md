@@ -15,7 +15,7 @@ The token `ADSB` names the ADS-B injector (it listens on `ADSB_SERIAL5`).
 |---|---|---|
 | `VehPort.ARP_SERIAL0` | `5760 + offset` | ArduPilot SITL TCP port (Logic ↔ SITL) |
 | `VehPort.LOGIC_ADSB` | `5761 + offset` | ADS-B beacons, ZMQ PUB (Logic → ADS-B injector) |
-| `VehPort.ARP_SERIAL1` | `5762 + offset` | ArduPilot SERIAL1 (TCP, auto-opened by SITL); read by the seeded QGC relay |
+| `VehPort.ARP_SERIAL1` | `5762 + offset` | ArduPilot SERIAL1 (TCP, auto-opened by SITL); read by the QGC relay |
 | `VehPort.ARP_SERIAL2` | `5763 + offset` | ArduPilot SERIAL2 (TCP, auto-opened by SITL) |
 | `VehPort.LOGIC_RID` | `5764 + offset` | Remote ID, ZMQ PUB (Logic → Oracle) |
 | `VehPort.ORC_RID` | `5765 + offset` | Remote ID, ZMQ PUB (Oracle → Logic) |
@@ -41,7 +41,7 @@ bind and a TCP listen on the same number do not conflict.
 slot | ours                  | SITL serial (TCP)
  +0  | ARP_SERIAL0   tcp     | SERIAL0
  +1  | LOGIC_ADSB/zmq tcp    | -
- +2  | ARP_SERIAL1   tcp     | SERIAL1 (seeded QGC relay)
+ +2  | ARP_SERIAL1   tcp     | SERIAL1 (QGC relay)
  +3  | ARP_SERIAL2   tcp     | SERIAL2
  +4  | LOGIC_RID/zmq tcp     | -
  +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=tcpclient:
@@ -79,7 +79,7 @@ vehicle takes several ports here — one per GCS monitoring it.
 
 | Constant | Value | Description |
 |---|---|---|
-| `SimPort.QGC_TELEM` | `14550` | QGroundControl UDP port — **fixed**, set by QGC itself. Senders: each SITL (free runs) or the relay (seeded runs) |
+| `SimPort.QGC_TELEM` | `14550` | QGroundControl UDP port — **fixed**, set by QGC itself. Sender: the QGC relay |
 | `SimPort.ORC_DONE` | `14560` | ZMQ ROUTER/DEALER for the Oracle done signal (free runs; seeded runs learn mission end from clock departures) |
 | `SimPort.ORC_CLOCK` | `14561` | Conductor, UDP, every clocked process ↔ Oracle — **seeded runs only** (see `timing-and-reproducibility.md`) |
 
@@ -112,8 +112,8 @@ ArduPilot SITL  ←────────────────────�
       │                                    │  UDP 5766+offset  (commands)
       │                                    ←────────────────────────────── GCS
       │
-      │  UDP 14550 (udpclient)
-      └──────────────────────────────────→ QGroundControl
+      │  TCP 5762+offset (SERIAL1)          UDP 14550
+      └──────────────→ QGC relay ─────────────────────→ QGroundControl
 ```
 
 ### Telemetry path (SITL → GCS)
@@ -135,40 +135,31 @@ from the GCS to ArduPilot on `ap_conn`. Whitelisted types: `MISSION_COUNT`,
 > **Note:** `LOGIC_CMD` is **not** a heartbeat channel. Logic opens the receiver with
 > `wait_hb=False` so it doesn't block waiting for a heartbeat that will never arrive.
 
-### QGC path (SITL → QGC, direct; free runs)
+### QGC path: view-only relay
 
-ArduPilot is the **UDP client** (`--serial6 udpclient:127.0.0.1:14550`). QGC is the UDP
-server on port 14550. **All SITL instances share the same QGC port.** Logic and QGC are
-independent links — Logic cannot inject messages into the QGC link via ArduPilot.
-
-> **Confidence:** Confirmed from repo (`simulator/visualizer/QGroundControl/qgc.py`, `simulator/config.py`)
-
-### QGC view-only relay (seeded runs)
-
-In the free link, QGC writes into SITL on wall time: heartbeats,
-`REQUEST_DATA_STREAM`, `COMMAND_LONG`, FTP, `PARAM_REQUEST_LIST`, and about 30
-`TERRAIN_DATA` per second per vehicle. That traffic is an unclocked input. In a
-seeded run (`QGC.read_only`, set by `Simulator.launch`), the link is made
-physically one-way, with a relay between SITL and QGC:
+QGC only watches, in every run. A two-way link would let QGC write into SITL on
+wall time: heartbeats, `REQUEST_DATA_STREAM`, `COMMAND_LONG`, FTP,
+`PARAM_REQUEST_LIST`, and about 30 `TERRAIN_DATA` per second per vehicle. That
+traffic is an unclocked input (it would break seeded runs) and lets QGC change
+what a run does. So the link is physically one-way, with a relay between SITL
+and QGC:
 
 ```text
-free:    SITL SERIAL6 ──UDP──────────────────────> QGC   (QGC_TELEM)
-seeded:  SITL SERIAL1 ──TCP──> relay ──UDP──────> QGC   (QGC_TELEM)
-             ARP_SERIAL1 + offset
-             (one per vehicle)                    (one for all vehicles)
+SITL SERIAL1 ──TCP──> relay ──UDP──────> QGC   (QGC_TELEM)
+    ARP_SERIAL1 + offset
+    (one per vehicle)                    (one for all vehicles)
 ```
 
-| Port | Role | Used in |
-|---|---|---|
-| `VehPort.ARP_SERIAL1` | Relay **input**: SITL's SERIAL1 TCP listener, one per vehicle | seeded runs |
-| `SimPort.QGC_TELEM` | QGC's **input**: where QGC receives every vehicle's telemetry | both modes |
+| Port | Role |
+|---|---|
+| `VehPort.ARP_SERIAL1` | Relay **input**: SITL's SERIAL1 TCP listener, one per vehicle |
+| `SimPort.QGC_TELEM` | QGC's **input**: where QGC receives every vehicle's telemetry |
 
 
 - **SITL side.** SITL gets `--serial1 tcp:2`, a TCP listener on
   `ARP_SERIAL1`. That is also SITL's default (`SITL_State.h`), but it is stated
   explicitly so the port doesn't depend on the default. SERIAL1 is otherwise
-  unused (free runs send to QGC from SERIAL6), so the relay needs no port of
-  its own. SITL also gets `--active-serial 1` (see `ardupilot-sitl.md`).
+  unused, so the relay needs no port of its own. SITL also gets `--active-serial 1` (see `ardupilot-sitl.md`).
   `qgc_view.parm` is added to its `--defaults`, to turn on `MAV2_*` stream
   rates.
 - **The relay.** `ViewerRelay` (`simulator/visualizer/QGroundControl/relay.py`)
@@ -179,7 +170,8 @@ seeded:  SITL SERIAL1 ──TCP──> relay ──UDP──────> QGC   
   relay answers itself, as the vehicle (`srcSystem = connection_id(sysid)`):
   - **Mission download** (`MISSION_REQUEST_LIST`, `MISSION_REQUEST(_INT)`),
     answered from the plan's mission file: the same items Logic uploads.
-    Fence and rally get count 0. So the free mode's mission poll is not needed.
+    Fence and rally get count 0. QGC can therefore start at once: no need to
+    wait for Logic's upload (see "QGC Downloads the Mission Only Once").
   - **Parameter download** (`PARAM_REQUEST_LIST`/`_READ`), answered from a
     snapshot (`param_snapshot.py`, below).
 - **Cleanup.** `Simulator.stop()` stops the relay, and starting a new relay
@@ -207,8 +199,8 @@ QGC behaviors that forced this design (2026-12-05, QGC + relay runs):
 - **Waypoints appear about 20–30 s after QGC starts**, the time QGC's own
   startup timeouts take.
 - **Limits:**
-  - QGC shows the *planned* mission, not the one on board (the free link never
-    re-downloads either);
+  - QGC shows the *planned* mission, not the one on board (QGC never
+    re-downloads anyway);
   - nothing can be commanded from QGC.
 
 Proof: seed 7 with QGC gives the same data files as seed 7 with NoVis, for
@@ -402,17 +394,10 @@ With QGC already up, its mission request beat Logic's upload (`count: 0`, no
 waypoints) for 1 copter; with 6 vehicles QGC was slower and got every mission.
 That race is why waypoints appeared "in some notebooks".
 
-**Fix (`simulator/visualizer/QGroundControl/qgc.py`):** when any vehicle flies an
-`AutoPlan`, `QGC.launch()` starts a background thread that binds 14550 itself,
-sends `MISSION_REQUEST_LIST` to each `AutoPlan` vehicle every 0.5 s and waits
-until its `MISSION_COUNT.count` equals the mission file's item count (home
-included; ArduPilot answers `DENIED` mid-upload), then closes the socket and
-starts QGC (fallback after `mission_wait_s`, default 120 s). Polling is needed:
-ArduCopter streams nothing but heartbeats on serial6 until a GCS requests
-streams, so `MISSION_CURRENT` never arrives on its own. SITL's UDP serial is a
-byte stream cut into datagrams, so the listener keeps one parser per sender
-address. Verified 2026-12-04: QGC got `count: 6` for 1 copter and for all 6 of
-the 4-GCS mix, waypoints drawn. Missions uploaded later (interventions,
+**Fix:** the QGC relay answers the mission download itself, from the plan's
+mission file (see "QGC path: view-only relay"), so there is no race with
+Logic's upload. (Before the relay, QGC was started only once a poll on 14550
+saw every `AutoPlan` mission on board.) Missions uploaded later (interventions,
 ghost-mission attacks) are still not shown — QGC never downloads again.
 
 > **Confidence:** Confirmed (QGC master `PlanManager.cc`/`MissionManager.cc` source + `PlanManagerLog` runs, 2026-12-04)

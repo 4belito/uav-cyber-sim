@@ -1,12 +1,12 @@
 """
-Parameter snapshot for the read-only QGC relay.
+Parameter snapshot for the one-way QGC relay.
 
 QGroundControl decides from a vehicle's parameters whether it is set up
 (calibrated sensors, radio, ...); with too few it opens "Vehicle Setup"
-instead of the map. In a seeded run the relay may not ask the real vehicles,
-so it serves this snapshot instead: the full parameter list of a throwaway SITL
-started from the same binary, model and parameter files, outside the clock and
-in a temporary folder. Nothing of it touches the simulation.
+instead of the map. The relay never asks the real vehicles, so it serves this
+snapshot instead: the full parameter list of a throwaway SITL started from the
+same binary, model and parameter files, outside the clock and in a temporary
+folder. Nothing of it touches the simulation.
 
 Snapshots are cached on disk, keyed by the binary and the parameter files'
 contents, so only the first run with a new build or parameter stack pays the

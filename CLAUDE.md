@@ -44,7 +44,6 @@ Jupyter notebooks in the root are the primary way to run simulations, numbered b
 
 - **Options.** `clock_step_s` (default 0.01) is the step length and the cost of one hop between processes. `start_time` (a timezone-aware `datetime`) sets the GPS date (default `SEEDED_START_TIME`, 2026-01-01 UTC, when seeded).
 - **Firmware.** Needs the ArduPilot fork flags `--clock-gate`, `--seed` and `--active-serial`.
-- **Difference from free runs:** QGC is view-only, through a one-way relay on `ARP_SERIAL1`.
 - **Not supported yet:** Gazebo, MITM, the Doppler game, `network_sim`.
 
 Details are in [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md).
@@ -95,7 +94,7 @@ ArduPilot SITL <--TCP--> Logic <--UDP--> [MITM proxy, optional] <--UDP--> GCS
 
 Port allocation is managed in [simulator/config.py](simulator/config.py) with per-vehicle offsets:
 
-- ARP_SERIAL0: `5760 + offset` (plus `ARP_SERIAL1`/`ARP_SERIAL2` at `5762`/`5763` for SITL's SERIAL1/SERIAL2; the seeded QGC relay reads `ARP_SERIAL1`)
+- ARP_SERIAL0: `5760 + offset` (plus `ARP_SERIAL1`/`ARP_SERIAL2` at `5762`/`5763` for SITL's SERIAL1/SERIAL2; the QGC relay reads `ARP_SERIAL1`)
 - LOGIC_ADSB: `5761 + offset`
 - LOGIC_RID/ORC_RID: `5764`/`5765 + offset`
 - LOGIC_CMD: `5766 + offset`
@@ -150,7 +149,7 @@ Two coordinate representations (see [simulator/helpers/coordinates.py](simulator
 
 ### Visualizers
 
-Abstract `Visualizer` base in [simulator/visualizer/visualizer.py](simulator/visualizer/visualizer.py), with three backends in [simulator/visualizer/](simulator/visualizer/): `gazebo/`, `QGroundControl/`, `novisualizer/`. Gazebo models and worlds are generated at runtime into `runtime_models/` and `runtime_worlds/`.
+Abstract `Visualizer` base in [simulator/visualizer/visualizer.py](simulator/visualizer/visualizer.py), with three backends in [simulator/visualizer/](simulator/visualizer/): `gazebo/`, `QGroundControl/`, `novisualizer/`. QGC is view-only in every run: a one-way relay (`QGroundControl/relay.py`) carries each SITL's SERIAL1 (`ARP_SERIAL1`) to QGC and drops whatever QGC sends. Gazebo models and worlds are generated at runtime into `runtime_models/` and `runtime_worlds/`.
 
 ## Submodules
 
@@ -163,7 +162,7 @@ After cloning: `git submodule update --init --recursive`
 
 Detailed architecture notes, confirmed behaviors, known bugs and fixes live in [`docs/context/`](docs/context/):
 
-- [`mavlink-routing.md`](docs/context/mavlink-routing.md) — port map (incl. `ADSB_SERIAL5` and seeded-only `ORC_CLOCK`, QGC relay on `ARP_SERIAL1`), QGC connection model, seeded QGC view-only relay (mission from file, parameter snapshot, why QGC needs both), ArduPilot MissionItemProtocol behavior
+- [`mavlink-routing.md`](docs/context/mavlink-routing.md) — port map (incl. `ADSB_SERIAL5` and seeded-only `ORC_CLOCK`, QGC relay on `ARP_SERIAL1`), QGC connection model, QGC view-only relay (mission from file, parameter snapshot, why QGC needs both), ArduPilot MissionItemProtocol behavior
 - [`mission-planning.md`](docs/context/mission-planning.md) — AutoPlan order, upload protocol (MISSION_COUNT resend, non-blocking steps); GuidedWaypointPlan ArduPlane (PlaneTakeOff/PlaneGoTo/PlaneLand, AUTOLAND_DIR_OFF, origin_heading threading)
 - [`ardupilot-sitl.md`](docs/context/ardupilot-sitl.md) — parm files, Gazebo Zephyr axis alignment, TECS/L1 tuning, plane-zephyr SITL physics model, frame-string routing, JSON model ROMFS gotcha, AUTOLAND parameters (WP_DIST/WP_ALT/DIR_OFF), fork flags (`--clock-gate`/`--seed`/`--active-serial`), active-channel rule, copter stream defaults off SERIAL0 and `MAVn_` numbering, wall-clock GPS date
 - [`copter-iris-sitl.md`](docs/context/copter-iris-sitl.md) — copter-iris frame: iris.json physics, copter-iris.parm, ROMFS auto-rebuild, trajectory equivalence vs gazebo-iris

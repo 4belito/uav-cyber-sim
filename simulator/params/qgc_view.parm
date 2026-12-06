@@ -1,7 +1,7 @@
 # ===============================
-# Overlay: QGroundControl as a view-only display (seeded runs)
+# Overlay: QGroundControl as a view-only display
 # ===============================
-# In a seeded run QGC reaches SITL's SERIAL1 only through a one-way relay, so
+# QGC reaches SITL's SERIAL1 only through a one-way relay, so
 # its REQUEST_DATA_STREAM never arrives and copter's default rates there are 0
 # (heartbeats only). These set, at boot, the rates QGC would have asked for.
 #

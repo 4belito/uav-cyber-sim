@@ -67,7 +67,7 @@ class VehPort(IntEnum):
     slot | ours                  | SITL serial (TCP)
      +0  | ARP_SERIAL0   tcp     | SERIAL0
      +1  | LOGIC_ADSB/zmq tcp    | -
-     +2  | ARP_SERIAL1   tcp     | SERIAL1 (seeded QGC relay)
+     +2  | ARP_SERIAL1   tcp     | SERIAL1 (QGC relay)
      +3  | ARP_SERIAL2   tcp     | SERIAL2
      +4  | LOGIC_RID/zmq tcp     | -
      +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=tcpclient:
@@ -83,7 +83,7 @@ class VehPort(IntEnum):
 
     ARP_SERIAL0 = 5760  # ArduPilot master port (TCP: LOGIC<->ARP)
     LOGIC_ADSB = 5761  # ADS-B beacons (ZMQ PUB: LOGIC->ADSB injector)
-    ARP_SERIAL1 = 5762  # ArduPilot SERIAL1 (TCP: ARP->seeded QGC relay->QGC)
+    ARP_SERIAL1 = 5762  # ArduPilot SERIAL1 (TCP: ARP->QGC relay->QGC)
     ARP_SERIAL2 = 5763  # ArduPilot SERIAL2 (TCP: auto-opened by SITL)
     LOGIC_RID = 5764  # Remote ID uplink (ZMQ PUB: LOGIC->ORC)
     ORC_RID = 5765  # Remote ID downlink (ZMQ PUB: ORC->LOGIC)
@@ -142,20 +142,18 @@ class SimPort(IntEnum):
     is still searched (stride `SITL_INSTANCE_STRIDE`) if a port is taken, and that
     search excludes the vehicle blocks explicitly.
 
-    QGC's two ports: `QGC_TELEM` is where QGC receives, in both modes. In free
-    runs each SITL sends to it straight from SERIAL6 (two-way). In seeded runs
-    a relay sits in between, so it also needs where it reads: each vehicle's
-    `VehPort.ARP_SERIAL1` (one-way; whatever QGC sends is dropped).
+    QGC's two ports: `QGC_TELEM` is where QGC receives. A relay sits between
+    it and the vehicles, reading each vehicle's `VehPort.ARP_SERIAL1` (one-way;
+    whatever QGC sends is dropped).
 
     ```text
-    free:    SITL SERIAL6 ──UDP──────────────────────> QGC   (QGC_TELEM)
-    seeded:  SITL SERIAL1 ──TCP──> relay ──UDP──────> QGC   (QGC_TELEM)
-                 ARP_SERIAL1 + offset
-                 (one per vehicle)                    (one for all vehicles)
+    SITL SERIAL1 ──TCP──> relay ──UDP──────> QGC   (QGC_TELEM)
+        ARP_SERIAL1 + offset
+        (one per vehicle)                    (one for all vehicles)
     ```
     """
 
-    QGC_TELEM = 14550  # QGroundControl's own UDP port (UDP: SITL or relay->QGC)
+    QGC_TELEM = 14550  # QGroundControl's own UDP port (UDP: relay->QGC)
     ORC_DONE = 14560  # ZMQ ROUTER/DEALER (->ORC)
     ORC_CLOCK = 14561  # Seeded runs only: conductor (UDP: every process <->ORC)
 

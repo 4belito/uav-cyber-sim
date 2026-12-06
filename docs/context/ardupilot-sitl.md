@@ -294,11 +294,12 @@ AUTOLAND_WP_ALT  14    # ≈ 8° glide slope (tan(8°) × 100 m ≈ 14 m)
 
 ---
 
-## Fork Command-Line Flags (seeded runs)
+## Fork Command-Line Flags
 
 The ArduPilot submodule carries SITL-only patches. Each one is inactive unless
-its flag is given. `Simulator._require_fork_options` checks the binary's
-`--help` and fails early on a stale build. See
+its flag is given (`--active-serial` by every QGC run, the others by seeded
+runs). A binary built before them rejects the flags and exits: rebuild from
+the submodule. See
 `timing-and-reproducibility.md` for how they are used.
 
 | Flag | Code | Effect |
@@ -314,7 +315,7 @@ its flag is given. `Simulator._require_fork_options` checks the binary's
 skips inactive channels, and it carries the `PARAM_VALUE` announcement that
 every `AP_Param::save` makes (`param_index` = -1, which encodes as 65535) and
 the ADS-B avoidance `COLLISION` message. `STATUSTEXT` also goes to *streaming*
-channels, so it gets through anyway. A receive-only link such as the seeded QGC
+channels, so it gets through anyway. A receive-only link such as the QGC
 relay would therefore never see parameter changes. `--active-serial 1` fixes
 that without anything being sent to SITL. Verified 2026-12-05: on a plane run
 the relay received `TKOFF_ALT` and `AUTOLAND_DIR_OFF` announcements.
@@ -324,8 +325,8 @@ the relay received `TKOFF_ALT` and `AUTOLAND_DIR_OFF` announcements.
 Copter's `MAVn_*` defaults are 0 for `POSITION` and `EXTRA1`–`EXTRA3` on every
 channel but the first. A link that never sends `REQUEST_DATA_STREAM` gets
 heartbeats only. `simulator/params/qgc_view.parm` sets `MAV2_*` rates for the
-seeded QGC link on SERIAL1. Channel numbers count the MAVLink serials in order,
-and `MAVn_` counts from 1: SERIAL0, 1, 2, 5, 6 → channels 0–4 → `MAV1_`…`MAV5_`
+QGC link on SERIAL1. Channel numbers count the MAVLink serials in order,
+and `MAVn_` counts from 1: SERIAL0, 1, 2, 5 → channels 0–3 → `MAV1_`…`MAV4_`
 (SERIAL3 and SERIAL4 are GPS). SERIAL1 is always the second MAVLink serial, so
 `MAV2_` doesn't move if other serials change. A higher serial's mapping would.
 
