@@ -24,6 +24,16 @@ SITL never sees either:
   `--active-serial 1` (it would otherwise count as active only after receiving
   something). Each announcement passing through updates the copy, so QGC's
   later re-reads get the current value.
+
+Everything else QGC asks of the vehicle is refused at once, as SITL never
+answers it: commands (`COMMAND_LONG`/`COMMAND_INT`) get a `COMMAND_ACK`
+`MAV_RESULT_UNSUPPORTED`, and MAVLink FTP requests a "file not found" NAK.
+QGC's connect sequence (autopilot version, available modes, component
+information, then the parameter file over FTP) asks those before the
+parameters and the mission; left unanswered, each waits out its retries and
+the mission arrives ~30 s after connecting. QGC clears its flight trail when a
+mission download completes, so by then the takeoff would be erased. Refused,
+QGC takes the same fallbacks as on a timeout, within a second.
 """
 
 from __future__ import annotations
@@ -57,6 +67,24 @@ PARAM_BURST = 32  # PARAM_VALUEs sent per loop pass (paced: QGC's buffer is fini
 PARAM_PAUSE_S = 0.005  # loop wait while a parameter list is being sent
 MISSION = mavlink2.MAV_MISSION_TYPE_MISSION
 AUTOPILOT_COMPID = 1
+# MAVLink FTP (payload header: seq u16, session, opcode, size, req_opcode, ...)
+FTP_PAYLOAD_LEN = 251
+FTP_RSP_NAK = 129
+FTP_ERR_FILE_NOT_FOUND = 10
+FTP_DATA_OFFSET = 12  # data[] follows the 12-byte header
+
+
+def _ftp_not_found(request: Sequence[int]) -> list[int]:
+    """Return the FTP NAK "file not found" payload answering `request`."""
+    seq = (request[0] | request[1] << 8) + 1  # a reply is one past the request
+    nak = [0] * FTP_PAYLOAD_LEN
+    nak[0], nak[1] = seq & 0xFF, (seq >> 8) & 0xFF
+    nak[2] = request[2]  # session
+    nak[3] = FTP_RSP_NAK  # opcode
+    nak[4] = 1  # size: the error code alone
+    nak[5] = request[3]  # req_opcode: the request's opcode
+    nak[FTP_DATA_OFFSET] = FTP_ERR_FILE_NOT_FOUND
+    return nak
 
 
 def _parser(srcsystem: int) -> mavlink2.MAVLink:
@@ -259,7 +287,7 @@ class ViewerRelay:
         )
 
     def _from_qgc(self, link: RelayLink) -> None:
-        """Read what QGC sent; answer mission downloads, drop everything else."""
+        """Read what QGC sent; answer or refuse it (see `_answer`), never forward."""
         try:
             data = link.udp.recv(65536)
         except OSError:
@@ -271,9 +299,34 @@ class ViewerRelay:
             self._answer(link, msg)
 
     def _answer(self, link: RelayLink, msg: mavlink2.MAVLink_message) -> None:
-        """Answer QGC's mission and parameter downloads, as the vehicle."""
+        """Answer QGC's mission and parameter downloads, refuse the rest."""
         mav = link.from_qgc
         src, srccomp = msg.get_srcSystem(), msg.get_srcComponent()
+        if isinstance(
+            msg,
+            (
+                mavlink2.MAVLink_command_long_message,
+                mavlink2.MAVLink_command_int_message,
+            ),
+        ):
+            if msg.target_system != link.sysid:
+                return
+            reply = mav.command_ack_encode(
+                msg.command,
+                mavlink2.MAV_RESULT_UNSUPPORTED,
+                target_system=src,
+                target_component=srccomp,
+            )
+            self._send(link, bytes(reply.pack(mav)))
+            return
+        if isinstance(msg, mavlink2.MAVLink_file_transfer_protocol_message):
+            if msg.target_system != link.sysid:
+                return
+            reply = mav.file_transfer_protocol_encode(
+                0, src, srccomp, _ftp_not_found(list(msg.payload))
+            )
+            self._send(link, bytes(reply.pack(mav)))
+            return
         if isinstance(msg, mavlink2.MAVLink_param_request_list_message):
             if msg.target_system == link.sysid and link.params:
                 link.params_due = deque(range(len(link.params)))

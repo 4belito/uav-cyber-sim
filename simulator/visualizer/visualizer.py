@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING, Generic
 from simulator.entities import SimVehicle, VehT
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     from simulator.helpers.coordinates import GRAPose
+    from simulator.oracle import Oracle
     from simulator.runtime.manifest import VisualizerClockManifest
 
 
@@ -71,6 +74,15 @@ class Visualizer(ABC, Generic[VehT]):
     def preview(self) -> None:
         """Show a static preview visualization."""
         pass
+
+    def overlays(self, oracle: Oracle) -> list[AbstractContextManager[object]]:
+        """
+        Return the live drawings to keep up while `Simulator.run()` flies.
+
+        Each is entered when the flying starts and exited when it ends. None by
+        default; Gazebo draws localization estimates and vehicle traces.
+        """
+        return []
 
     def stop(self) -> None:
         """Release what `launch` started in this process (nothing by default)."""

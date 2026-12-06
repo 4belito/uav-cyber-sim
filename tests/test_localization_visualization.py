@@ -1,12 +1,12 @@
-"""Focused tests for localization uncertainty and Gazebo overlays."""
+"""Focused tests for localization uncertainty and the live Gazebo overlays."""
 
 from __future__ import annotations
 
 import math
 import unittest
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from simulator.config import Color
 from simulator.entities.radio import RadioModel
@@ -17,7 +17,7 @@ from simulator.localization.estimate import Reception, RIDEstimate
 from simulator.localization.rssi import RSSIMultilateration
 from simulator.sim import Simulator
 from simulator.visualizer.gazebo.gazebo import Gazebo
-from simulator.visualizer.gazebo.live_markers import LocalizationOverlay
+from simulator.visualizer.gazebo.live_markers import LocalizationOverlay, TraceOverlay
 
 
 class LocalizationUncertaintyTests(unittest.TestCase):
@@ -125,17 +125,16 @@ class SimulatorLocalizationOverlayTests(unittest.TestCase):
 
     def setUp(self) -> None:
         """Build a minimal configured simulator without launching processes."""
-        self.simulator = object.__new__(Simulator)
         self.visualizer = object.__new__(Gazebo)
         self.visualizer.show_localization = True
         self.visualizer.show_localization_ranges = True
+        self.visualizer.show_traces = False
         self.gcs = SimGCS(name="localizer")
         self.gcs.add(RSSILocalization(RadioModel()))
         self.gcs.vehicles.append(
             SimpleNamespace(sysid=1, color=Color.GREEN, report_rid_rx=True)
         )
-        self.simulator.visualizer = self.visualizer
-        self.simulator.oracle = SimpleNamespace(gcss={"localizer": self.gcs})
+        self.oracle = SimpleNamespace(gcss={"localizer": self.gcs}, vehicles={})
 
     def test_run_registers_overlay_for_configured_gcs(self) -> None:
         """Start the automatic overlay with its observer and range settings."""
@@ -143,11 +142,10 @@ class SimulatorLocalizationOverlayTests(unittest.TestCase):
             "simulator.visualizer.gazebo.live_markers.LocalizationOverlay",
             return_value=nullcontext(),
         ) as overlay:
-            with ExitStack() as stack:
-                self.simulator._enter_localization_overlays(stack)
+            self.visualizer.overlays(self.oracle)  # type: ignore[arg-type]
 
         overlay.assert_called_once_with(
-            self.simulator.oracle,
+            self.oracle,
             self.gcs,
             {1: Color.GREEN},
             show_ranges=True,
@@ -159,9 +157,82 @@ class SimulatorLocalizationOverlayTests(unittest.TestCase):
         with patch(
             "simulator.visualizer.gazebo.live_markers.LocalizationOverlay"
         ) as overlay:
-            with ExitStack() as stack:
-                self.simulator._enter_localization_overlays(stack)
+            self.assertEqual(self.visualizer.overlays(self.oracle), [])  # type: ignore[arg-type]
         overlay.assert_not_called()
+
+    def test_run_enters_every_visualizer_overlay(self) -> None:
+        """`Simulator.run()` keeps the visualizer's overlays up while flying."""
+        simulator = object.__new__(Simulator)
+        entered: list[str] = []
+
+        class Probe:
+            def __enter__(self) -> None:
+                entered.append("in")
+
+            def __exit__(self, *exc: object) -> None:
+                entered.append("out")
+
+        def fly(timeout: float | None) -> bool:
+            entered.append("fly")
+            return True
+
+        simulator.visualizer = SimpleNamespace(overlays=lambda oracle: [Probe()])  # type: ignore[assignment]
+        simulator.oracle = SimpleNamespace(run=fly)  # type: ignore[assignment]
+        simulator.manifest = None
+        simulator.unassigned_procs = {}
+        with patch.object(Simulator, "launch"):
+            self.assertTrue(simulator.run())
+        self.assertEqual(entered, ["in", "fly", "out"])
+
+
+class TraceOverlayTests(unittest.TestCase):
+    """Test the live vehicle traces (`Gazebo(show_traces=...)`)."""
+
+    def setUp(self) -> None:
+        """Build a simulator with three known vehicles, launching nothing."""
+        self.visualizer = object.__new__(Gazebo)
+        self.visualizer.show_localization = False
+        vehicles = {i: SimpleNamespace(color=Color.BLUE) for i in (1, 2, 3)}
+        self.oracle = SimpleNamespace(vehicles=vehicles, gcss={})
+
+    def _enter(self, show_traces: bool | frozenset[int]) -> MagicMock:
+        self.visualizer.show_traces = show_traces
+        with patch(
+            "simulator.visualizer.gazebo.live_markers.TraceOverlay",
+            return_value=nullcontext(),
+        ) as overlay:
+            self.visualizer.overlays(self.oracle)  # type: ignore[arg-type]
+        return overlay
+
+    def test_off_by_default(self) -> None:
+        """`False` starts no overlay."""
+        self._enter(False).assert_not_called()
+
+    def test_true_traces_every_vehicle(self) -> None:
+        """`True` traces every vehicle."""
+        overlay = self._enter(True)
+        overlay.assert_called_once_with(self.oracle, [1, 2, 3])
+
+    def test_sysids_trace_only_known_ones(self) -> None:
+        """A sysid list traces only those; an unknown sysid is warned about."""
+        with self.assertLogs(level="WARNING"):
+            overlay = self._enter(frozenset({3, 1, 9}))
+        overlay.assert_called_once_with(self.oracle, [1, 3])
+
+    def test_points_kept_only_after_min_step(self) -> None:
+        """A hovering vehicle adds no points; one that moves does."""
+        positions = {1: ENU(0.0, 0.0, 10.0)}
+        oracle = SimpleNamespace(true_position=positions.get)
+        overlay = TraceOverlay(oracle, [1, 2], min_step_m=0.5)  # type: ignore[arg-type]
+        overlay._sample()
+        positions[1] = ENU(0.2, 0.0, 10.0)
+        overlay._sample()
+        positions[1] = ENU(1.0, 0.0, 10.0)
+        overlay._sample()
+        self.assertEqual(
+            list(overlay._trails[1]), [ENU(0.0, 0.0, 10.0), ENU(1.0, 0.0, 10.0)]
+        )
+        self.assertEqual(list(overlay._trails[2]), [])
 
 
 if __name__ == "__main__":

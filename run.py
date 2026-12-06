@@ -115,7 +115,6 @@ def build_scenario(visualizer: str, gra_origin: GRAPose, enu_origin: ENUPose) ->
                 side_len=side_len,
                 alt=altitude,
                 name="simple_auto_plan",
-                sysid=sysid,
                 gra_origin=gra_origin,
                 relative_home=base_home,
                 firmware=model.firmware,

@@ -9,6 +9,10 @@ worker, waits (without the GIL) for the plan, and publishes each own vehicle's
 path to a `PathHolder`. `FollowPlan` steps (`planner/actions/navigation.py`) read
 the holders and send the setpoints at their own rate.
 
+In a seeded run there is no thread: the host's clocked loop calls
+`GamePlayer.step` every clock step, which plans in place when one is due, so
+each plan takes effect at the same sim time in every run.
+
 Each vehicle runs its own sim clock (headless SITLs boot seconds apart), so a
 snapshot carries one clock reading per own vehicle and each path is stamped with
 its vehicle's clock.
@@ -118,6 +122,7 @@ class GamePlayer(threading.Thread):
         self.holders = list(holders)
         self._stop_event = threading.Event()
         self._warned_unconverged = False
+        self._next_plan: float | None = None  # first own clock of the next plan
         self._plan_logs: list[DataLogger] = []
         # "spawn": the host has threads, which `fork` would copy in a broken state.
         ctx = mp.get_context("spawn")
@@ -157,15 +162,9 @@ class GamePlayer(threading.Thread):
     def run(self) -> None:
         """Plan whenever a re-plan is due, until stopped."""
         self.warm_up()
-        next_plan: float | None = None
         try:
             while not self._stop_event.is_set():
-                snap = self.snapshot()
-                if snap is not None:
-                    x0, clocks = snap
-                    if next_plan is None or clocks[0] >= next_plan:
-                        next_plan = clocks[0] + self.replan_s
-                        self._plan(x0, clocks)
+                self._poll()
                 time.sleep(_POLL_S)
             self._conn.send(None)
         except (EOFError, OSError):
@@ -173,6 +172,34 @@ class GamePlayer(threading.Thread):
         self._worker.join(timeout=2.0)
         if self._worker.is_alive():
             self._worker.terminate()
+
+    def step(self) -> None:
+        """
+        Re-plan now if one is due, in the caller's thread (seeded runs).
+
+        A seeded run calls this from its clocked loop at every step instead of
+        `start`ing the thread: the snapshot is taken at a fixed clock step and
+        the clock waits for the plan, so the plan reaches the vehicles at the
+        same sim time in every run. (The thread's plans land whenever the
+        worker answers in wall time.) `stop` still shuts the worker down.
+        """
+        if self._stop_event.is_set():
+            return
+        self.warm_up()
+        try:
+            self._poll()
+        except (EOFError, OSError):
+            self._stop_event.set()  # the host is shutting down
+
+    def _poll(self) -> None:
+        """Plan once if a re-plan is due (`replan_s` after the last one)."""
+        snap = self.snapshot()
+        if snap is None:
+            return
+        x0, clocks = snap
+        if self._next_plan is None or clocks[0] >= self._next_plan:
+            self._next_plan = clocks[0] + self.replan_s
+            self._plan(x0, clocks)
 
     def _plan(self, x0: FloatArray, clocks: Sequence[float]) -> None:
         self._conn.send((x0, clocks[0]))

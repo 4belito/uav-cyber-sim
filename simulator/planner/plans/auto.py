@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import tempfile
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from pymavlink.dialects.v20.ardupilotmega import MAVLink_mission_item_message as ItemMsg
@@ -11,10 +15,12 @@ from simulator.helpers.connections.mavlink.customtypes.mission import MissionLoa
 from simulator.helpers.connections.mavlink.enums import CmdNav, Frame
 from simulator.helpers.coordinates import ENUPose, ENUs, GRAPose, GRAs
 from simulator.planner.actions import (
+    make_change_wp_radius,
     make_monitoring,
     make_start_mission,
     make_upload_mission,
 )
+from simulator.planner.defaults import WP_MARGIN
 from simulator.planner.plan import Plan, PlanSpec
 
 if TYPE_CHECKING:
@@ -31,7 +37,11 @@ class AutoPlan(Plan):
     - **Steering:** the whole mission is uploaded once and the autopilot flies it
       on its own in AUTO mode; Logic only monitors progress.
     - **Timing:** set by the autopilot: each waypoint is reached whenever the
-      vehicle gets there, at up to `navigation_speed`.
+      vehicle gets there, at up to `navigation_speed`. `wp_margin` sets the
+      autopilot's own acceptance radius (`WP_RADIUS` / `WPNAV_RADIUS`).
+    - **Defaults:** `wp_margin`, `navigation_speed` and `takeoff_alt` left as
+      None resolve per firmware, the same way as in `GuidedWaypointPlan` (see
+      `simulator.planner.defaults`).
     - **End:** when the autopilot reaches the last mission item.
 
     With `plan_not_before_s`, the vehicle stays on the ground until then (the
@@ -43,7 +53,8 @@ class AutoPlan(Plan):
         name: str,
         mission_path: str,
         firmware: Firmware,
-        navigation_speed: float = 5.0,
+        wp_margin: float | None = None,
+        navigation_speed: float | None = None,
         plan_not_before_s: float | None = None,
     ):
         super().__init__(name=name, not_before_s=plan_not_before_s)
@@ -51,6 +62,8 @@ class AutoPlan(Plan):
         self.mission_path = mission_path
         item_count = MissionLoader().load(mission_path)
         self.add(make_upload_mission(mission_path=self.mission_path))
+        radius = wp_margin if wp_margin is not None else WP_MARGIN[firmware]
+        self.add(make_change_wp_radius(radius=radius, firmware=firmware))
         self.extend(
             Plan.arm(
                 navigation_speed=navigation_speed,
@@ -65,6 +78,7 @@ class AutoPlan(Plan):
             kwargs={
                 "name": name,
                 "mission_path": mission_path,
+                "wp_margin": wp_margin,
                 "navigation_speed": navigation_speed,
                 "firmware": firmware,
                 "plan_not_before_s": plan_not_before_s,
@@ -82,18 +96,36 @@ class AutoPlan(Plan):
             name=kwargs["name"],
             mission_path=kwargs["mission_path"],
             firmware=kwargs["firmware"],
-            navigation_speed=kwargs.get("navigation_speed", 5),
+            wp_margin=kwargs.get("wp_margin"),
+            navigation_speed=kwargs.get("navigation_speed"),
             plan_not_before_s=kwargs.get("plan_not_before_s"),
         )
 
     @staticmethod
-    def default_mission_path(sysid: int) -> str:
-        """Per-vehicle mission file used when no `mission_path` is given."""
-        return str(MISSIONS_PATH / f"mission_{sysid}.waypoints")
+    def _save(mission: MissionLoader, mission_path: str | None) -> str:
+        """
+        Save `mission` and return the path written.
+
+        Without `mission_path` the file is named after its contents,
+        `MISSIONS_PATH/mission_<hash>.waypoints`: different missions never share
+        a file, identical ones do (harmless), and the name is the same every run.
+        """
+        if mission_path is not None:
+            mission.save(mission_path)
+            return mission_path
+        MISSIONS_PATH.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=MISSIONS_PATH, suffix=".tmp")
+        os.close(fd)
+        mission.save(tmp)
+        digest = hashlib.sha256(Path(tmp).read_bytes()).hexdigest()[:12]
+        path = MISSIONS_PATH / f"mission_{digest}.waypoints"
+        os.replace(tmp, path)
+        return str(path)
 
     @classmethod
     def rectangle_traj(
         cls,
+        name: str,
         xlen: float,
         ylen: float,
         alt: float,
@@ -101,18 +133,14 @@ class AutoPlan(Plan):
         relative_home: ENUPose,
         firmware: Firmware,
         mission_path: str | None = None,
-        name: str = "auto_rectangle_plan",
-        sysid: int = 1,
         clockwise: bool = True,
-        navigation_speed: float = 5.0,
+        wp_margin: float | None = None,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land: bool = True,
         plan_not_before_s: float | None = None,
     ) -> Self:
-        """
-        Create a rectangular auto plan from relative waypoints.
-
-        `mission_path` defaults to `default_mission_path(sysid)`.
-        """
+        """Create a rectangular auto plan (see `from_relative_path`)."""
         relative_path = Plan.create_rectangle_path(
             xlen=xlen,
             ylen=ylen,
@@ -120,52 +148,51 @@ class AutoPlan(Plan):
             clockwise=clockwise,
         )
         return cls.from_relative_path(
-            name=name,
-            sysid=sysid,
+            relative_path=relative_path,
+            firmware=firmware,
             gra_origin=gra_origin,
             relative_home=relative_home,
-            relative_path=relative_path,
+            name=name,
             mission_path=mission_path,
+            wp_margin=wp_margin,
             navigation_speed=navigation_speed,
+            takeoff_alt=takeoff_alt,
             land=land,
-            firmware=firmware,
             plan_not_before_s=plan_not_before_s,
         )
 
     @classmethod
     def square_traj(
         cls,
+        name: str,
         side_len: float,
         alt: float,
         gra_origin: GRAPose,
         relative_home: ENUPose,
         firmware: Firmware,
         mission_path: str | None = None,
-        name: str = "auto_square_plan",
-        sysid: int = 1,
         clockwise: bool = True,
-        navigation_speed: float = 5.0,
+        wp_margin: float | None = None,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land: bool = True,
         plan_not_before_s: float | None = None,
     ) -> Self:
-        """
-        Create a square auto plan from relative waypoints.
-
-        `mission_path` defaults to `default_mission_path(sysid)`.
-        """
+        """Create a square auto plan (see `from_relative_path`)."""
         return cls.rectangle_traj(
             xlen=side_len,
             ylen=side_len,
             alt=alt,
+            firmware=firmware,
             gra_origin=gra_origin,
-            mission_path=mission_path,
             relative_home=relative_home,
             name=name,
-            sysid=sysid,
+            mission_path=mission_path,
             clockwise=clockwise,
+            wp_margin=wp_margin,
             navigation_speed=navigation_speed,
+            takeoff_alt=takeoff_alt,
             land=land,
-            firmware=firmware,
             plan_not_before_s=plan_not_before_s,
         )
 
@@ -173,86 +200,95 @@ class AutoPlan(Plan):
     def from_path(
         cls,
         name: str,
-        sysid: int,
         gra_wps: GRAs,
         firmware: Firmware,
         mission_path: str | None = None,
-        navigation_speed: float = 5.0,
+        wp_margin: float | None = None,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land: bool = True,
         plan_not_before_s: float | None = None,
     ) -> Self:
         """
-        Create and save a basic mission to file.
+        Create an auto plan from absolute waypoints (home first).
 
-        `mission_path` defaults to `default_mission_path(sysid)`.
+        `mission_path` defaults to a file named after the mission (see `_save`).
         """
-        mission_path = mission_path or cls.default_mission_path(sysid)
-        AutoPlan.save_basic_mission(
-            mission_path,
-            sysid,
+        mission_path = AutoPlan.save_basic_mission(
             gra_wps,
-            land,  # navigation_speed
+            mission_path=mission_path,
+            land=land,
+            takeoff_alt=takeoff_alt,
         )
-        plan = cls(
+        return cls(
             name=name,
-            mission_path=str(mission_path),
-            navigation_speed=navigation_speed,
+            mission_path=mission_path,
             firmware=firmware,
+            wp_margin=wp_margin,
+            navigation_speed=navigation_speed,
             plan_not_before_s=plan_not_before_s,
         )
-        return plan
 
     @classmethod
     def from_relative_path(
         cls,
         name: str,
-        sysid: int,
         gra_origin: GRAPose,
         relative_home: ENUPose,
         relative_path: ENUs,
         firmware: Firmware,
         mission_path: str | None = None,
-        navigation_speed: float = 5.0,
+        wp_margin: float | None = None,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land: bool = True,
         plan_not_before_s: float | None = None,
     ) -> Self:
         """
-        Create and save a basic mission from relative waypoints to file.
+        Create an auto plan from waypoints relative to the vehicle's home.
 
-        `mission_path` defaults to `default_mission_path(sysid)` — one file per
-        vehicle, so the caller rarely needs to pass it.
+        `relative_home` places home relative to `gra_origin`. `takeoff_alt` is
+        the altitude of the mission's TAKEOFF item (default: the first
+        waypoint's). A plane flies straight until it gets there, so a lower one
+        lets it turn at the first waypoint instead of overshooting.
+
+        `mission_path` defaults to a file named after the mission (see `_save`),
+        so the caller rarely needs to pass it.
         """
-        mission_path = mission_path or cls.default_mission_path(sysid)
-        AutoPlan.save_basic_mission_from_relative(
-            mission_path,
-            sysid,
-            gra_origin,
-            relative_home,
+        mission_path = AutoPlan.save_basic_mission_from_relative(
             relative_path,
-            land,
+            gra_origin,
+            relative_home=relative_home,
+            mission_path=mission_path,
+            land=land,
+            takeoff_alt=takeoff_alt,
         )
-
-        plan = cls(
+        return cls(
             name=name,
-            mission_path=str(mission_path),
-            navigation_speed=navigation_speed,
+            mission_path=mission_path,
             firmware=firmware,
+            wp_margin=wp_margin,
+            navigation_speed=navigation_speed,
             plan_not_before_s=plan_not_before_s,
         )
 
-        return plan
-
     @staticmethod
     def save_basic_mission(
-        mission_path: str,
-        sysid: int,
         gra_wps: GRAs,
+        mission_path: str | None = None,
         land: bool = True,
         takeoff_alt: float | None = None,
-    ):
-        """Save the mission to file and returns number of items."""
+    ) -> str:
+        """
+        Save HOME, TAKEOFF, waypoints and LAND to a mission file.
+
+        Returns the path written; `mission_path` None names the file after the
+        mission (see `_save`).
+        """
         wps = gra_wps
-        mission_loader = MissionLoader(sysid, target_component=0)
+        # The file has no target system; the upload uses the vehicle's own.
+        target = 1
+        mission_loader = MissionLoader(target, target_component=0)
         mission_loader.add_latlonalt(
             lat=wps[0].lat,
             lon=wps[0].lon,
@@ -264,7 +300,7 @@ class AutoPlan(Plan):
         tk_alt = takeoff_alt if takeoff_alt is not None else wps[1].alt
         mission_loader.add(
             ItemMsg(
-                sysid,
+                target,
                 0,
                 0,
                 Frame.GLOBAL_RELATIVE_ALT,
@@ -291,7 +327,7 @@ class AutoPlan(Plan):
         if land:
             mission_loader.add(
                 ItemMsg(
-                    sysid,
+                    target,
                     0,
                     0,
                     Frame.GLOBAL_RELATIVE_ALT,
@@ -307,22 +343,22 @@ class AutoPlan(Plan):
                     0,
                 )
             )
-        mission_loader.save(mission_path)
+        return AutoPlan._save(mission_loader, mission_path)
 
     @staticmethod
     def save_basic_mission_from_relative(
-        mission_path: str,
-        sysid: int,
+        relative_path: ENUs,
         gra_origin: GRAPose,
         relative_home: ENUPose,
-        relative_path: ENUs,
+        mission_path: str | None = None,
         land: bool = True,
-    ):
-        """Convert ENU waypoints to GRAs and save the mission to file."""
+        takeoff_alt: float | None = None,
+    ) -> str:
+        """Convert ENU waypoints to GRAs, save the mission, return its path."""
         gra_wps = GRAPose.resolve_path(gra_origin, relative_home, relative_path)
-        AutoPlan.save_basic_mission(
-            mission_path,
-            sysid,
+        return AutoPlan.save_basic_mission(
             gra_wps,
-            land,  # speed
+            mission_path=mission_path,
+            land=land,
+            takeoff_alt=takeoff_alt,
         )

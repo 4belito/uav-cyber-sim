@@ -22,6 +22,7 @@ import shutil
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jinja2
 
@@ -38,6 +39,13 @@ from simulator.helpers.processes import create_process
 from simulator.runtime.manifest import VisualizerClockManifest, git_describe
 from simulator.visualizer.gazebo.preview import GazMarker, GazMarkers, show_markers
 from simulator.visualizer.visualizer import Visualizer
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from contextlib import AbstractContextManager
+
+    from simulator.oracle import Oracle
+    from simulator.visualizer.gazebo.live_markers import LiveOverlay
 
 # Gazebo's physics step when a world sets no <max_step_size>.
 _DEFAULT_STEP_S = 0.001
@@ -74,8 +82,15 @@ class Gazebo(Visualizer[GazVehicle]):
     Gazebo-specific simulator that launches Vehicles in a Gazebo world.
     It configures vehicle models, world markers, and coordinates with ArduPilot logic.
 
-    `show_localization` enables live estimate overlays during `Simulator.run()`;
+    Live overlays, drawn while `Simulator.run()` flies (see `overlays`):
+
+    `show_localization` draws each localizing GCS's estimates (on by default; it
+    only shows when a GCS has localization configured);
     `show_localization_ranges` additionally draws observer range spheres.
+    `show_traces` draws each vehicle's flown path, in its color: `False`
+    (default) for none, `True` for every vehicle, or an iterable of sysids for
+    only those (e.g. `[1, 255]`). The path is the true one, so a Remote ID
+    spoofer is traced where it really flies.
     """
 
     def __init__(
@@ -84,12 +99,16 @@ class Gazebo(Visualizer[GazVehicle]):
         world_path: str,
         show_localization: bool = True,
         show_localization_ranges: bool = False,
+        show_traces: bool | Iterable[int] = False,
     ) -> None:
         super().__init__(gra_origin)
         self.world_path = Path(world_path)
         self.markers: GazMarkers = []
         self.show_localization = show_localization
         self.show_localization_ranges = show_localization_ranges
+        self.show_traces: bool | frozenset[int] = (
+            show_traces if isinstance(show_traces, bool) else frozenset(show_traces)
+        )
         self.physics_step_s = _DEFAULT_STEP_S  # read from the world at launch
 
     @property
@@ -164,6 +183,58 @@ class Gazebo(Visualizer[GazVehicle]):
             "physics_step_s": self.physics_step_s,
             "source": git_describe("ardupilot_gazebo"),
         }
+
+    def overlays(self, oracle: Oracle) -> list[AbstractContextManager[object]]:
+        """Return the live overlays the `show_*` options ask for."""
+        overlays: list[AbstractContextManager[object]] = []
+        if self.show_localization:
+            overlays += self._localization_overlays(oracle)
+        overlays += self._trace_overlays(oracle)
+        return overlays
+
+    def _localization_overlays(self, oracle: Oracle) -> list[LiveOverlay]:
+        """One overlay per GCS with localization configured and observers."""
+        from simulator.localization.config import LocalizationSpec
+        from simulator.visualizer.gazebo.live_markers import LocalizationOverlay
+
+        overlays: list[LiveOverlay] = []
+        for gcs in oracle.gcss.values():
+            if not any(isinstance(c, LocalizationSpec) for c in gcs.controllers):
+                continue
+            observers = {
+                vehicle.sysid: vehicle.color
+                for vehicle in gcs.vehicles
+                if vehicle.report_rid_rx
+            }
+            if not observers:
+                continue
+            overlays.append(
+                LocalizationOverlay(
+                    oracle,
+                    gcs,
+                    observers,
+                    show_ranges=self.show_localization_ranges,
+                )
+            )
+        return overlays
+
+    def _trace_overlays(self, oracle: Oracle) -> list[LiveOverlay]:
+        """One overlay tracing the vehicles `show_traces` names (none if none)."""
+        from simulator.visualizer.gazebo.live_markers import TraceOverlay
+
+        vehicles = oracle.vehicles
+        if self.show_traces is True:
+            sysids = sorted(vehicles)
+        elif self.show_traces is False:
+            return []
+        else:
+            unknown = self.show_traces - vehicles.keys()
+            if unknown:
+                logging.warning(
+                    f"🖍️  show_traces: no vehicle with sysid {sorted(unknown)}"
+                )
+            sysids = sorted(self.show_traces & vehicles.keys())
+        return [TraceOverlay(oracle, sysids)] if sysids else []
 
     def preview(
         self,

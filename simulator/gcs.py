@@ -121,7 +121,13 @@ class GCS(ManagedProcess):
             for sysid, vehrun in self.vehruntimes.items()
             if vehrun.cmd_conn is not None
         }
-        self.control = GCSContext(self.name, self.gra_origin, self.sysids[:], cmd_conns)
+        self.control = GCSContext(
+            self.name,
+            self.gra_origin,
+            self.sysids[:],
+            cmd_conns,
+            seeded=self.clock_config is not None,
+        )
         for spec in controllers:
             self.control.add(spec)
 

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 from fake_link import ORIGIN, FakeManager, bind
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
@@ -51,6 +52,9 @@ def roundtrip(plan: Plan) -> Plan:
     """Rebuild a plan from its spec, serialized as the process config does."""
     kwargs: dict[str, Any] = json.loads(json.dumps(plan.get_spec().kwargs))
     return type(plan).from_spec(**kwargs)
+
+
+ZERO = ENUPose(0, 0, 0, 0)
 
 
 class SpecRoundTripTests(unittest.TestCase):
@@ -99,6 +103,7 @@ class SpecRoundTripTests(unittest.TestCase):
         """Auto."""
         with tempfile.TemporaryDirectory() as tmp:
             plan = AutoPlan.square_traj(
+                name="auto_square_plan",
                 side_len=20,
                 alt=10,
                 gra_origin=GRAPose(-35.36, 149.16, 0, 0),
@@ -199,6 +204,7 @@ class PlanNotBeforeTests(unittest.TestCase):
                 name="g", wps=WPS, firmware="ArduCopter", plan_not_before_s=not_before_s
             ),
             AutoPlan.square_traj(
+                name="auto_square_plan",
                 side_len=20,
                 alt=10,
                 gra_origin=GRAPose(-35.36, 149.16, 0, 0),
@@ -298,26 +304,117 @@ class RelativePathTests(unittest.TestCase):
         """Square is rectangle with equal sides."""
         for fw in FIRMWARES:
             with self.subTest(fw=fw):
-                sq = GuidedWaypointPlan.square_traj(side_len=25, alt=10, firmware=fw)
+                sq = GuidedWaypointPlan.square_traj(
+                    name="guided_square_plan",
+                    side_len=25,
+                    alt=10,
+                    enu_origin=ZERO,
+                    relative_home=ZERO,
+                    firmware=fw,
+                )
                 rect = GuidedWaypointPlan.rectangle_traj(
-                    xlen=25, ylen=25, alt=10, firmware=fw, name="guided_square_plan"
+                    name="guided_square_plan",
+                    xlen=25,
+                    ylen=25,
+                    alt=10,
+                    enu_origin=ZERO,
+                    relative_home=ZERO,
+                    firmware=fw,
                 )
                 self.assertEqual(sq.get_spec(), rect.get_spec())
 
-    def test_default_origin_and_home_are_zero(self) -> None:
-        """Default origin and home are zero."""
-        rel = [ENU(0, 0, 0), ENU(10, 0, 5), ENU(0, 0, 0)]
-        zero = ENUPose(0, 0, 0, 0)
-        implicit = GuidedWaypointPlan.from_relative_path(
-            relative_path=rel, firmware="ArduCopter"
+
+class DefaultsTests(unittest.TestCase):
+    """None arguments resolve per firmware, the same way in AUTO and GUIDED."""
+
+    REL = [ENU(0, 0, 0), ENU(40, 0, 12), ENU(40, 40, 20), ENU(0, 0, 0)]
+
+    @staticmethod
+    def _steps(plan: Plan) -> list[Any]:
+        return [s for a in plan.steps for s in a.steps]
+
+    def test_guided_takeoff_and_margin_defaults(self) -> None:
+        """GUIDED takes off to the first waypoint's altitude, firmware margin."""
+        for fw, margin in (("ArduCopter", 2.0), ("ArduPlane", 30.0)):
+            with self.subTest(fw=fw):
+                plan = GuidedWaypointPlan.from_relative_path(
+                    name="guided",
+                    enu_origin=ZERO,
+                    relative_home=ZERO,
+                    relative_path=self.REL,
+                    firmware=cast("Firmware", fw),
+                )
+                steps = self._steps(plan)
+                takeoff = next(s for s in steps if hasattr(s, "_altitude"))
+                self.assertEqual(takeoff._altitude, 12)  # noqa: SLF001
+                goto = next(s for s in steps if isinstance(s, GoTo))
+                self.assertEqual(goto.wp_margin, margin)
+
+    def test_navigation_speed_none_keeps_parameter(self) -> None:
+        """None sets no speed; any number, 5 included, is sent."""
+        for speed, expected in ((None, False), (5.0, True)):
+            with self.subTest(speed=speed):
+                plan = GuidedWaypointPlan.from_relative_path(
+                    name="guided",
+                    enu_origin=ZERO,
+                    relative_home=ZERO,
+                    relative_path=self.REL,
+                    firmware="ArduCopter",
+                    navigation_speed=speed,
+                )
+                names = [a.name for a in plan.steps]
+                self.assertEqual(Action.Names.CHANGE_NAVSPEED in names, expected)
+
+    def test_auto_default_mission_file_is_named_by_content(self) -> None:
+        """Different missions get different files; the same one, the same file."""
+        origin = GRAPose(-35.36, 149.16, 0, 0)
+        home = ENUPose(0, 0, 0, 0)
+        other = [ENU(0, 0, 0), ENU(80, 0, 12), ENU(0, 0, 0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("simulator.planner.plans.auto.MISSIONS_PATH", Path(tmp)):
+                paths = [
+                    AutoPlan.from_relative_path(
+                        name="auto",
+                        relative_home=home,
+                        relative_path=path,
+                        gra_origin=origin,
+                        firmware="ArduCopter",
+                    ).mission_path
+                    for path in (self.REL, self.REL, other)
+                ]
+            self.assertEqual(paths[0], paths[1])
+            self.assertNotEqual(paths[0], paths[2])
+            self.assertEqual(
+                sorted(p.name for p in Path(tmp).iterdir()),
+                sorted({Path(p).name for p in paths}),
+            )
+
+    def test_auto_sets_firmware_wp_radius(self) -> None:
+        """AUTO writes the firmware's default radius when wp_margin is None."""
+        cases = (
+            ("ArduCopter", None, b"WPNAV_RADIUS", 200),
+            ("ArduPlane", None, b"WP_RADIUS", 30.0),
+            ("ArduPlane", 45, b"WP_RADIUS", 45.0),
         )
-        explicit = GuidedWaypointPlan.from_relative_path(
-            relative_path=rel,
-            firmware="ArduCopter",
-            enu_origin=zero,
-            relative_home=zero,
-        )
-        self.assertEqual(implicit.get_spec(), explicit.get_spec())
+        with tempfile.TemporaryDirectory() as tmp:
+            for fw, margin, param, value in cases:
+                with self.subTest(fw=fw, margin=margin):
+                    plan = AutoPlan.from_relative_path(
+                        name="auto",
+                        relative_home=ENUPose(0, 0, 0, 0),
+                        relative_path=self.REL,
+                        gra_origin=GRAPose(-35.36, 149.16, 0, 0),
+                        firmware=cast("Firmware", fw),
+                        mission_path=str(Path(tmp) / "m.waypoints"),
+                        wp_margin=margin,
+                    )
+                    radius = [
+                        s
+                        for s in self._steps(plan)
+                        if getattr(s, "param_id", None) == param
+                    ]
+                    self.assertEqual(len(radius), 1)
+                    self.assertEqual(radius[0].param_value, value)
 
 
 class GoToTests(unittest.TestCase):
@@ -325,8 +422,8 @@ class GoToTests(unittest.TestCase):
 
     def test_default_margins(self) -> None:
         """Default margins."""
-        self.assertEqual(GoTo(wp=ENU(1, 2, 3), name="c").wp_margin, 0.5)
-        self.assertEqual(PlaneGoTo(wp=ENU(1, 2, 3), name="p").wp_margin, 70.0)
+        self.assertEqual(GoTo(wp=ENU(1, 2, 3), name="c").wp_margin, 2.0)
+        self.assertEqual(PlaneGoTo(wp=ENU(1, 2, 3), name="p").wp_margin, 30.0)
         self.assertEqual(
             PlaneGoTo(wp=ENU(1, 2, 3), name="p", wp_margin=25).wp_margin, 25
         )

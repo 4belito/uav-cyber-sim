@@ -69,12 +69,16 @@ class GCSContext:
     - `sysids` — every vehicle the GCS monitors.
     - `cmd_conns` — command links of the vehicles it owns (only those).
     - `controllers` — the controllers built so far, in build order.
+    - `seeded` — the GCS runs on the conductor's clock (a seeded run): its
+      controllers are only advanced by `tick`, from one clocked loop, and
+      must not act on their own threads.
     """
 
     name: str
     gra_origin: GRA
     sysids: list[int]
     cmd_conns: dict[int, MAVConnection]
+    seeded: bool = False
     controllers: list[Controller] = field(default_factory=list[Controller])
 
     def add(self, spec: ControllerSpec) -> Controller:

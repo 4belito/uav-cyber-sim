@@ -23,6 +23,7 @@ from simulator.helpers.connections.mavlink.enums import Cmd, Frame, MsgID
 from simulator.helpers.connections.mavlink.streams import ask_msg, stop_msg
 from simulator.helpers.coordinates import ENU, ENUs
 from simulator.planner.action import Action
+from simulator.planner.defaults import WP_MARGIN
 from simulator.planner.step import Step
 
 if TYPE_CHECKING:
@@ -38,7 +39,7 @@ class GoTo(Step):
     """Step to move the vehicle to a global waypoint."""
 
     # Arrival radius (m) used when `wp_margin` is None.
-    DEFAULT_WP_MARGIN: float = 0.5
+    DEFAULT_WP_MARGIN: float = WP_MARGIN["ArduCopter"]
 
     def __init__(
         self,
@@ -98,14 +99,13 @@ class PlaneGoTo(GoTo):
     Set WP_LOITER_RAD in your model's parm file to reflect the minimum turn
     radius the airframe can sustain at cruise speed: R_min = v²/(g·tan(bank)).
 
-    wp_margin MUST exceed the model's WP_LOITER_RAD. The default of 70 m is
-    conservative enough to work with the firmware default of 60 m on any model.
-    For a model with a smaller WP_LOITER_RAD (e.g. 20 m for Zephyr), pass a
-    tighter wp_margin (e.g. 25–30 m) to get more accurate waypoint tracking.
+    wp_margin MUST exceed the model's WP_LOITER_RAD. The default (30 m, see
+    `simulator.planner.defaults`) suits the Zephyr's 20 m; a model with a larger
+    WP_LOITER_RAD needs a larger wp_margin.
     """
 
-    # Must exceed WP_LOITER_RAD (firmware default 60 m).
-    DEFAULT_WP_MARGIN: float = 70.0
+    # Must exceed WP_LOITER_RAD (20 m in gazebo-zephyr.parm).
+    DEFAULT_WP_MARGIN: float = WP_MARGIN["ArduPlane"]
 
     def _send_target(self) -> None:
         """Send DO_REPOSITION to the target lat/lon/alt."""

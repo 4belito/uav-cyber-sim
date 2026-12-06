@@ -32,6 +32,9 @@ class GuidedWaypointPlan(Plan):
       seconds after launch (the main FLY action's `not_before_s`), so several
       vehicles can set off together. `plan_not_before_s` keeps it on the
       ground, disarmed, until then (the plan's own `not_before_s`, see `Plan`).
+    - **Defaults:** `wp_margin`, `navigation_speed` and `takeoff_alt` left as
+      None resolve per firmware, the same way as in `AutoPlan` (see
+      `simulator.planner.defaults`).
     - **End:** after the last waypoint it lands (`land=True`, the default) or
       holds position.
     """
@@ -42,8 +45,8 @@ class GuidedWaypointPlan(Plan):
         wps: ENUs,
         firmware: Firmware,
         wp_margin: float | None = None,
-        navigation_speed: float = 5,
-        takeoff_alt: float = 1.0,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land_bearing: float | None = None,
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
@@ -59,9 +62,11 @@ class GuidedWaypointPlan(Plan):
         if land_bearing is None and firmware == "ArduPlane" and len(wps) >= 2:
             land_bearing = enu_bearing(wps[-2], wps[-1])
         self.extend(Plan.arm(navigation_speed=navigation_speed, firmware=firmware))
+        # Default: the first navigation waypoint's altitude, as in AutoPlan.
+        first_wp = wps[1] if len(wps) >= 2 else wps[0]
         self.add(
             make_takeoff(
-                altitude=takeoff_alt,
+                altitude=takeoff_alt if takeoff_alt is not None else first_wp.z,
                 firmware=firmware,
                 land_bearing=land_bearing,
             )
@@ -128,8 +133,8 @@ class GuidedWaypointPlan(Plan):
             name=kwargs["name"],
             wps=enu_wps,
             wp_margin=kwargs.get("wp_margin"),
-            navigation_speed=kwargs.get("navigation_speed", 5),
-            takeoff_alt=kwargs.get("takeoff_alt", 1.0),
+            navigation_speed=kwargs.get("navigation_speed"),
+            takeoff_alt=kwargs.get("takeoff_alt"),
             land_bearing=kwargs.get("land_bearing"),
             autoland_alt=kwargs.get("autoland_alt"),
             autoland_wp_dist=kwargs.get("autoland_wp_dist"),
@@ -142,20 +147,22 @@ class GuidedWaypointPlan(Plan):
     @classmethod
     def rectangle_traj(
         cls,
+        name: str,
         xlen: float,
         ylen: float,
         alt: float,
+        enu_origin: ENUPose,
+        relative_home: ENUPose,
         firmware: Firmware,
-        name: str = "guided_rectangle_plan",
-        enu_origin: ENUPose | None = None,
-        relative_home: ENUPose | None = None,
         clockwise: bool = True,
         wp_margin: float | None = None,
-        navigation_speed: float = 5,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land_bearing: float | None = None,
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
         land: bool = True,
+        fly_not_before_s: float | None = None,
         plan_not_before_s: float | None = None,
     ) -> Self:
         """Create a rectangular guided plan."""
@@ -170,23 +177,26 @@ class GuidedWaypointPlan(Plan):
             name=name,
             wp_margin=wp_margin,
             navigation_speed=navigation_speed,
+            takeoff_alt=takeoff_alt,
             land_bearing=land_bearing,
             autoland_alt=autoland_alt,
             autoland_wp_dist=autoland_wp_dist,
             land=land,
+            fly_not_before_s=fly_not_before_s,
             plan_not_before_s=plan_not_before_s,
         )
 
     @classmethod
     def from_relative_path(
         cls,
+        name: str,
+        enu_origin: ENUPose,
+        relative_home: ENUPose,
         relative_path: ENUs,
         firmware: Firmware,
-        enu_origin: ENUPose | None = None,
-        relative_home: ENUPose | None = None,
-        name: str = "guided_plan",
         wp_margin: float | None = None,
-        navigation_speed: float = 5,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land_bearing: float | None = None,
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
@@ -195,16 +205,13 @@ class GuidedWaypointPlan(Plan):
         plan_not_before_s: float | None = None,
     ) -> Self:
         """Create GuidedWaypointPlan from relative path."""
-        if enu_origin is None:
-            enu_origin = ENUPose(0, 0, 0, 0)
-        if relative_home is None:
-            relative_home = ENUPose(0, 0, 0, 0)
         wps = ENUPose.resolve_path(enu_origin, relative_home, relative_path)
         return cls(
             name=name,
             wps=wps,
             wp_margin=wp_margin,
             navigation_speed=navigation_speed,
+            takeoff_alt=takeoff_alt,
             land_bearing=land_bearing,
             autoland_alt=autoland_alt,
             autoland_wp_dist=autoland_wp_dist,
@@ -217,19 +224,21 @@ class GuidedWaypointPlan(Plan):
     @classmethod
     def square_traj(
         cls,
+        name: str,
         side_len: float,
         alt: float,
+        enu_origin: ENUPose,
+        relative_home: ENUPose,
         firmware: Firmware,
-        name: str = "guided_square_plan",
-        enu_origin: ENUPose | None = None,
-        relative_home: ENUPose | None = None,
         clockwise: bool = True,
         wp_margin: float | None = None,
-        navigation_speed: float = 5,
+        navigation_speed: float | None = None,
+        takeoff_alt: float | None = None,
         land_bearing: float | None = None,
         autoland_alt: float | None = None,
         autoland_wp_dist: float | None = None,
         land: bool = True,
+        fly_not_before_s: float | None = None,
         plan_not_before_s: float | None = None,
     ) -> Self:
         """Create a square guided plan."""
@@ -243,10 +252,12 @@ class GuidedWaypointPlan(Plan):
             name=name,
             wp_margin=wp_margin,
             navigation_speed=navigation_speed,
+            takeoff_alt=takeoff_alt,
             land_bearing=land_bearing,
             autoland_alt=autoland_alt,
             autoland_wp_dist=autoland_wp_dist,
             land=land,
             firmware=firmware,
+            fly_not_before_s=fly_not_before_s,
             plan_not_before_s=plan_not_before_s,
         )

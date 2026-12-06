@@ -48,8 +48,11 @@ class ObserverGameController(Controller):
         cmd_conns: dict[int, MAVConnection],
         gra_origin: GRA,
         ukf: DopplerUKF,
+        stepped: bool = False,
     ) -> None:
         self.game = game
+        # Seeded run: plan from `tick` on the clock, not on the player's thread.
+        self._stepped = stepped
         self.gra_origin = gra_origin
         self.ukf = ukf
         self._cmds: dict[int, VehicleCommander] = {}
@@ -99,8 +102,11 @@ class ObserverGameController(Controller):
             # Track from the game start, as rid_localization does (also resets a
             # UKF that ran before the game).
             self.ukf.start()
-            self._player.start()
+            if not self._stepped:
+                self._player.start()
             logging.info(f"🎲 GCS: observer game started ({self.game.case})")
+        if self._stepped:
+            self._player.step()
         step = self._steps[sysid]
         if step.state not in (State.DONE, State.FAILED):
             step.act()

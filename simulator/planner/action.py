@@ -46,6 +46,7 @@ class Action(MissionElement, Generic[T]):
         LAND = "LAND"
         CHANGE_FLIGHTMODE = "MODE"
         CHANGE_NAVSPEED = "CHANGE_NAV_SPEED"
+        CHANGE_WP_RADIUS = "CHANGE_WP_RADIUS"
         START_MISSION = "START_MISSION"
         UPLOAD_MISSION = "UPLOAD_MISSION"
         WAIT = "WAIT"
@@ -63,6 +64,7 @@ class Action(MissionElement, Generic[T]):
                 Action.Names.LAND: "🛬",
                 Action.Names.CHANGE_FLIGHTMODE: "⚙️",
                 Action.Names.CHANGE_NAVSPEED: "🎚️",
+                Action.Names.CHANGE_WP_RADIUS: "🎯",
                 Action.Names.START_MISSION: "🚀",
                 Action.Names.UPLOAD_MISSION: "💾",
                 Action.Names.WAIT: "🕒",

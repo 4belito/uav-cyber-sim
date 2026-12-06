@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import matplotlib.pyplot as plt
@@ -30,7 +31,8 @@ from simulator.helpers.logging.log_reader import read_true_track
 from simulator.runtime.grid import Grid
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from matplotlib.figure import Figure
@@ -194,6 +196,13 @@ class Oracle:
         self._noise_seed = 0
         self._rid_receivers: dict[int, EpochReceiver[RIDFrame]] = {}
         self._rid_senders: dict[int, EpochSender] = {}
+
+        # What `run` keeps up while flying, and what ends the run's processes
+        # when it returns or fails (see `bind`).
+        self._run_overlays: (
+            Callable[[], list[AbstractContextManager[object]]] | None
+        ) = None
+        self._on_run_end: Callable[[bool | None], None] | None = None
         self._frames: dict[int, list[RIDFrame]] = {}
         self._done_sysids: set[int] = set()
         self._newly_done: list[int] = []
@@ -266,6 +275,8 @@ class Oracle:
         port_offset: int,
         conductor: Conductor | None = None,
         noise_seed: int = 0,
+        on_run_end: Callable[[bool | None], None] | None = None,
+        run_overlays: Callable[[], list[AbstractContextManager[object]]] | None = None,
     ) -> None:
         """
         Attach this Oracle to a launched simulation.
@@ -276,6 +287,12 @@ class Oracle:
 
         A seeded run passes its `conductor` (which `run` then drives) and the
         `noise_seed` the channel noise of each beacon is drawn from.
+
+        `on_run_end` is called as `run` returns (with its result) or fails
+        (with None): the Simulator passes what ends the run's processes, so a
+        notebook calling `run` directly leaves none behind. `run_overlays`
+        gives the live drawings (`Visualizer.overlays`) `run` keeps up while
+        flying, closed before `on_run_end`, so they work there too.
         """
         if self._bound:
             raise RuntimeError(
@@ -332,6 +349,8 @@ class Oracle:
             self._rid_senders = {
                 sysid: EpochSender(sock) for sysid, sock in self.rid_out_socks.items()
             }
+        self._on_run_end = on_run_end
+        self._run_overlays = run_overlays
         self._bound = True
 
     def wait_done(self):
@@ -381,9 +400,28 @@ class Oracle:
 
         Returns True when everything completed, False when the timeout ended
         the wait. Either way the Oracle's own threads are wound down before
-        returning, so nothing is left spinning; the simulation's *processes*
-        outlive this call, and `Simulator.stop()` is what ends those.
+        returning, so nothing is left spinning. As in `Simulator.run`, the
+        visualizer's live overlays (traces, localization) are drawn while it
+        flies, and the simulation's *processes* are then ended (see `bind`):
+        on completion those of the vehicles no GCS owns (the visualizer stays
+        up), on a timeout or an error all of them (`Simulator.stop()`).
         """
+        try:
+            with ExitStack() as overlays:
+                if self._run_overlays is not None:
+                    for overlay in self._run_overlays():
+                        overlays.enter_context(overlay)
+                completed = self._run(timeout)
+        except BaseException:
+            if self._on_run_end is not None:
+                self._on_run_end(None)
+            raise
+        if self._on_run_end is not None:
+            self._on_run_end(completed)
+        return completed
+
+    def _run(self, timeout: float | None) -> bool:
+        """Run the Oracle (see `run`), leaving the processes as they are."""
         if not self._bound:
             raise RuntimeError(
                 "Oracle.run() called before the Oracle was bound to a "

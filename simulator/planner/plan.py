@@ -133,13 +133,17 @@ class Plan(ActionSequence, ABC):
         cls,
         firmware: Firmware,
         name: str = "ARM",
-        navigation_speed: float = 5,
+        navigation_speed: float | None = None,
     ) -> ActionSequence:
-        """Create a plan to execute a mission in auto mode."""
+        """
+        Create the pre-arm, mode, speed and arm actions.
+
+        `navigation_speed` None keeps the vehicle's parameter-file speed.
+        """
         actions = ActionSequence(name, emoji="🔐")
         actions.add(make_pre_arm(firmware=firmware))
         actions.add(make_set_mode(guided_mode(firmware)))
-        if navigation_speed != 5:
+        if navigation_speed is not None:
             actions.add(
                 make_change_nav_speed(speed=navigation_speed, firmware=firmware)
             )

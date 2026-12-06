@@ -6,9 +6,12 @@ move. This module draws markers at runtime through Gazebo classic's `/marker`
 ignition-transport service:
 
 - `GazLiveMarkers` — low-level client: spheres, line lists/strips, deletes.
-- `LocalizationOverlay` — a background thread that, during a Remote ID
-  localization run, draws each transmitter estimate, its covariance ellipsoid,
-  observer rays, and the estimated and true trails.
+- `LiveOverlay` — base of the live drawings `Simulator.run()` starts (chosen by
+  `Gazebo.overlays`): a background thread that redraws a few times a second.
+- `LocalizationOverlay` — during a Remote ID localization run, draws each
+  transmitter estimate, its covariance ellipsoid, observer rays, and the
+  trail of past estimates (trace the true path with `TraceOverlay`).
+- `TraceOverlay` — draws chosen vehicles' flown paths (`Gazebo(show_traces=...)`).
 
 `/marker` is reached through `marker_bridge`, a tiny C++ program (source next to
 this file) compiled on first use into `runtime_bin/` and kept open for the
@@ -25,9 +28,10 @@ import math
 import subprocess
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections import deque
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Literal
+from typing import IO, TYPE_CHECKING, Literal, Self
 
 import numpy as np
 
@@ -442,15 +446,89 @@ class GazLiveMarkers:
             )
 
 
+class LiveOverlay(ABC):
+    """
+    A drawing that follows the run live: redrawn by a daemon thread.
+
+    Every `1 / rate_hz` s (at least 2 s when only the slow `gz marker` fallback
+    is available) the thread calls `_update`, which reads what it needs and
+    redraws through `self._markers`. An error there is logged, never raised,
+    so a drawing glitch cannot kill the run. Use as a context manager, or call
+    `start()` and `stop()`; the last frame stays on screen while Gazebo is open.
+    """
+
+    LABEL = "Live"  # names the thread's warnings
+
+    def __init__(self, rate_hz: float) -> None:
+        self.rate_hz = rate_hz
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._markers: GazLiveMarkers | None = None
+
+    @abstractmethod
+    def _update(self) -> None:
+        """Read the latest state and redraw (called from the drawing thread)."""
+
+    def start(self) -> None:
+        """Start drawing (in a daemon thread)."""
+        if self._thread is not None:
+            return
+        self._markers = GazLiveMarkers()
+        period = 1.0 / self.rate_hz
+        if not self._markers.fast:
+            period = max(period, 2.0)
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, args=(period,), name=type(self).__name__, daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop drawing; the last frame stays on screen while Gazebo is open."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        if self._markers is not None:
+            self._markers.close()
+            self._markers = None
+
+    def __enter__(self) -> Self:
+        self.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.stop()
+
+    def _loop(self, period: float) -> None:
+        while not self._stop.wait(period):
+            try:
+                self._update()
+            except Exception as e:  # never kill the run over a drawing glitch
+                logging.warning(f"🖍️  {self.LABEL} overlay error: {e}")
+
+
 _CHI2_95_3D = 7.814727903251179
 _IDENTITY_QUATERNION: Quaternion = (1.0, 0.0, 0.0, 0.0)
 
 
-class LocalizationOverlay:
-    """Draw live estimates for one GCS and all transmitters it localizes."""
+class LocalizationOverlay(LiveOverlay):
+    """
+    Draw live estimates for one GCS and all transmitters it localizes.
+
+    Draws only what localization knows: the estimate, its uncertainty, the
+    observer rays and the estimates' trail. A vehicle's true path is a
+    `TraceOverlay` (`Gazebo(show_traces=...)`), the same for any vehicle.
+    """
 
     NS = "rid_localization"
-    _ESTIMATE, _EST_TRAIL, _TRUE_TRAIL, _CLAIM = 1, 2, 3, 4
+    LABEL = "Localization"
+    _ESTIMATE, _EST_TRAIL, _CLAIM = 1, 2, 4
     _RAY0, _RANGE0 = 100, 200
 
     def __init__(
@@ -470,13 +548,13 @@ class LocalizationOverlay:
         show_ranges: bool = False,
         stale_s: float = 3.0,
     ) -> None:
+        super().__init__(rate_hz)
         self.oracle = oracle
         self.gcs = gcs
         self.estimates_path = gcs.rid_estimates_path
         self.tx_sysid = tx_sysid
         self.observers = dict(observers)
         self.claimed = claimed
-        self.rate_hz = rate_hz
         self.trail_len = trail_len
         self.estimate_radius_m = estimate_radius_m
         self.min_radius_m = min_radius_m
@@ -485,58 +563,14 @@ class LocalizationOverlay:
         self.show_ranges = show_ranges
         self.stale_s = stale_s
         self._est_trails: dict[int, deque[ENU]] = {}
-        self._true_trails: dict[int, deque[ENU]] = {}
         self._latest: dict[int, RIDEstimate] = {}
         self._latest_wall: dict[int, float] = {}
         self._offset = 0
         self._partial = ""
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._markers: GazLiveMarkers | None = None
 
-    def start(self) -> None:
-        """Start drawing (in a daemon thread)."""
-        if self._thread is not None:
-            return
-        self._markers = GazLiveMarkers()
-        period = 1.0 / self.rate_hz
-        if not self._markers.fast:
-            period = max(period, 2.0)
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, args=(period,), name="LocalizationOverlay", daemon=True
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        """Stop drawing; the last frame stays on screen while Gazebo is open."""
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
-        if self._markers is not None:
-            self._markers.close()
-            self._markers = None
-
-    def __enter__(self) -> LocalizationOverlay:
-        self.start()
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        self.stop()
-
-    def _loop(self, period: float) -> None:
-        while not self._stop.wait(period):
-            try:
-                self._read_new_estimates()
-                self._draw()
-            except Exception as e:  # never kill the run over a drawing glitch
-                logging.warning(f"🖍️  Localization overlay error: {e}")
+    def _update(self) -> None:
+        self._read_new_estimates()
+        self._draw()
 
     def _namespace(self, tx_sysid: int) -> str:
         return f"{self.NS}_{self.gcs.name}_{tx_sysid}"
@@ -558,7 +592,6 @@ class LocalizationOverlay:
                     self._markers.clear(self._namespace(tx_sysid))
             self._offset, self._partial = 0, ""
             self._est_trails.clear()
-            self._true_trails.clear()
             self._latest.clear()
             self._latest_wall.clear()
         with path.open() as f:
@@ -596,17 +629,6 @@ class LocalizationOverlay:
         if markers is None:
             return
         ns = self._namespace(tx_sysid)
-        true_pos = self.oracle.true_position(tx_sysid)
-        if true_pos is not None:
-            self._trail(self._true_trails, tx_sysid).append(true_pos)
-        true_color = (
-            self.oracle.vehicles[tx_sysid].color
-            if tx_sysid in self.oracle.vehicles
-            else Color.RED
-        )
-        markers.strip(
-            ns, self._TRUE_TRAIL, list(self._true_trails.get(tx_sysid, ())), true_color
-        )
         markers.strip(
             ns, self._EST_TRAIL, list(self._est_trails.get(tx_sysid, ())), Color.WHITE
         )
@@ -704,3 +726,57 @@ class LocalizationOverlay:
             return
         width = 2.0 * self.ray_radius_m * thickness
         markers.dashed(ns, marker_id, a, b, color, width)
+
+
+class TraceOverlay(LiveOverlay):
+    """
+    Draw each chosen vehicle's flown path live, as a line in its own color.
+
+    The path is the Oracle's ground truth (`Oracle.true_position`), so a vehicle
+    spoofing its Remote ID is still traced where it really flies. A point is
+    kept only once the vehicle has moved `min_step_m` from the last one, so a
+    hovering vehicle adds nothing; past `max_points` the oldest points drop.
+    """
+
+    NS = "trace"
+    LABEL = "Trace"
+
+    def __init__(
+        self,
+        oracle: Oracle,
+        sysids: Iterable[int],
+        *,
+        rate_hz: float = 4.0,
+        min_step_m: float = 0.5,
+        max_points: int = 2000,
+    ) -> None:
+        super().__init__(rate_hz)
+        self.oracle = oracle
+        self.sysids = list(dict.fromkeys(sysids))
+        self.min_step_m = min_step_m
+        self.max_points = max_points
+        self._trails: dict[int, deque[ENU]] = {
+            sysid: deque(maxlen=max_points) for sysid in self.sysids
+        }
+
+    def _update(self) -> None:
+        self._sample()
+        self._draw()
+
+    def _sample(self) -> None:
+        """Append each vehicle's current true position if it moved enough."""
+        for sysid, trail in self._trails.items():
+            pos = self.oracle.true_position(sysid)
+            if pos is None:
+                continue
+            if not trail or ENU.distance(trail[-1], pos) >= self.min_step_m:
+                trail.append(pos)
+
+    def _draw(self) -> None:
+        markers = self._markers
+        if markers is None:
+            return
+        for sysid, trail in self._trails.items():
+            vehicle = self.oracle.vehicles.get(sysid)
+            color = vehicle.color if vehicle is not None else Color.WHITE
+            markers.strip(f"{self.NS}_{sysid}", 0, list(trail), color)

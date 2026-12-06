@@ -136,14 +136,19 @@ class PlaneTakeOff(Step):
         self.mav_manager.send(ask_msg(self.conn, MsgID.GLOBAL_POSITION_INT))
 
     def check_fn(self) -> bool:
-        """Wait for IN_AIR, then switch back to GUIDED."""
+        """Wait for IN_AIR and half the takeoff altitude, then switch to GUIDED."""
         msg = self.mav_manager.state.get("EXTENDED_SYS_STATE")
         in_air = bool(msg and msg.landed_state == LandState.IN_AIR)
+        # ArduPlane reports IN_AIR from ground speed alone (is_flying), so it is
+        # already set during the takeoff roll; GUIDED there cuts the throttle on
+        # the ground. Wait until the plane has climbed as well.
+        gpi = self.mav_manager.state.get("GLOBAL_POSITION_INT")
+        climbed = bool(gpi and gpi.relative_alt / 1000 >= 0.5 * self._altitude)
         pos = self.get_enu_position()
         if pos is not None:
             self.current_pos = pos
             logging.info(f"Vehicle {self.sysid}: 📍 Position: {pos.short()}")
-        if in_air and not self._switched_to_guided:
+        if in_air and climbed and not self._switched_to_guided:
             self.mav_manager.send(
                 self.conn.mav.set_mode_encode(
                     self.conn.target_system,

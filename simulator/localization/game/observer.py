@@ -107,4 +107,6 @@ class ObserverGame(ControllerSpec):
             f"🎲 GCS {ctx.name}: steering observers {self.observer_sysids} "
             f"({self.case})"
         )
-        return ObserverGameController(self, cmd_conns, ctx.gra_origin, loc.estimator)
+        return ObserverGameController(
+            self, cmd_conns, ctx.gra_origin, loc.estimator, stepped=ctx.seeded
+        )

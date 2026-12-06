@@ -20,6 +20,7 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Self
 
+from simulator.clock import now
 from simulator.entities.riddata import RIDData
 from simulator.helpers.coordinates import ENU
 from simulator.localization.game.model import joint_state
@@ -70,6 +71,7 @@ class PlaySpoofer(FollowPlan):
         self.settings = settings
         self._get_rid: RIDGetter | None = None
         self._player: GamePlayer | None = None
+        self._stepped = False  # seeded run: plan from `check_fn`, no thread
 
     def set_rid_getter(self, fn: RIDGetter) -> None:
         """
@@ -101,11 +103,15 @@ class PlaySpoofer(FollowPlan):
         super().exec_fn()
         player = self._make_player()
         player.log_plans([self.sysid])
-        player.start()
+        self._stepped = now.installed() is not None
+        if not self._stepped:  # seeded: `check_fn` plans on the clock instead
+            player.start()
         logging.info(f"🎲 Vehicle {self.sysid}: game started ({self.case})")
 
     def check_fn(self) -> bool:
         """Fly the plan; stop the planner thread when done."""
+        if self._stepped and self._player is not None:
+            self._player.step()
         done = super().check_fn()
         if done and self._player is not None:
             self._player.stop()

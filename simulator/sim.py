@@ -59,6 +59,7 @@ from simulator.runtime.vehicle_launcher import launch_vehicle
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Sequence
+    from contextlib import AbstractContextManager
     from subprocess import Popen
 
     from simulator.configs import GCSConfig, GCSVehicleConfig, LogicConfig
@@ -161,6 +162,9 @@ class Simulator(Generic[VehT]):
         self.start_time = start_time
         self.conductor: Conductor | None = None
         self.manifest: RunManifest | None = None
+        # Set while `run` drives the Oracle: `run` then ends the processes itself.
+        self._in_run = False
+        self._stopped = False  # `stop` has run; a second call does nothing
         setup_logging(
             LOGS_PATH / f"{self.oracle_name}.log", verbose=verbose, console_output=True
         )
@@ -239,6 +243,8 @@ class Simulator(Generic[VehT]):
             port_offset=self.orc_port_offset,
             conductor=self.conductor,
             noise_seed=noise_seed,
+            on_run_end=self._end_oracle_run,
+            run_overlays=self._oracle_run_overlays,
         )
         self.manifest = build_manifest(
             self.oracle, visualizer=self.visualizer.name, speedup=self.speedup
@@ -256,20 +262,12 @@ class Simulator(Generic[VehT]):
 
     def _check_seeded_scenario(self) -> None:
         """Reject, before anything starts, what a seeded run cannot clock yet."""
-        from simulator.localization.game.observer import ObserverGame
-        from simulator.planner.plans.game import GamePlan
-
         unsupported: list[str] = []
         if self.oracle.network_sim:
             unsupported.append("Oracle(network_sim=True)")
         for sysid, veh in sorted(self.oracle.vehicles.items()):
             if veh.mitm is not None:
                 unsupported.append(f"vehicle {sysid}'s MITM proxy")
-            if isinstance(veh.plan, GamePlan):
-                unsupported.append(f"vehicle {sysid}'s GamePlan")
-        for name, gcs in self.oracle.gcss.items():
-            if any(isinstance(spec, ObserverGame) for spec in gcs.controllers):
-                unsupported.append(f"GCS {name}'s ObserverGame controller")
         if unsupported:
             raise NotImplementedError(
                 "A seeded (reproducible) run does not support yet: "
@@ -386,9 +384,11 @@ class Simulator(Generic[VehT]):
         """
         self.launch()
         t0 = time.monotonic()
+        self._in_run = True
         try:
             with ExitStack() as overlays:
-                self._enter_localization_overlays(overlays)
+                for overlay in self.visualizer.overlays(self.oracle):
+                    overlays.enter_context(overlay)
                 completed = self.oracle.run(timeout=timeout)
         except BaseException:
             # Ctrl-C too: a half-stopped run holds ports and fails the next launch.
@@ -403,37 +403,30 @@ class Simulator(Generic[VehT]):
         self._record_outcome(completed, timeout, t0)
         return completed
 
-    def _enter_localization_overlays(self, stack: ExitStack) -> None:
-        """Start live Gazebo overlays for GCSs with localization configured."""
-        if self.visualizer.name != "Gazebo":
+    def _oracle_run_overlays(self) -> list[AbstractContextManager[object]]:
+        """
+        Return the visualizer's live overlays, for `oracle.run()` called directly.
+
+        Inside `run`, which enters them itself, there are none.
+        """
+        return [] if self._in_run else self.visualizer.overlays(self.oracle)
+
+    def _end_oracle_run(self, completed: bool | None) -> None:
+        """
+        End the run's processes as `run` does, when `oracle.run()` is called directly.
+
+        The Oracle calls this as its `run` returns (`completed`) or fails
+        (None), so `launch()` then `oracle.run()` leaves no SITL or Logic
+        behind: on completion the vehicles no GCS owns are stopped (the
+        visualizer stays on screen), otherwise everything (`stop`). Inside
+        `run`, which ends them itself after closing its overlays, it does nothing.
+        """
+        if self._in_run:
             return
-        from simulator.visualizer.gazebo.gazebo import Gazebo
-
-        visualizer = self.visualizer
-        if not isinstance(visualizer, Gazebo) or not visualizer.show_localization:
-            return
-
-        from simulator.localization.config import LocalizationSpec
-        from simulator.visualizer.gazebo.live_markers import LocalizationOverlay
-
-        for gcs in self.oracle.gcss.values():
-            if not any(isinstance(c, LocalizationSpec) for c in gcs.controllers):
-                continue
-            observers = {
-                vehicle.sysid: vehicle.color
-                for vehicle in gcs.vehicles
-                if vehicle.report_rid_rx
-            }
-            if not observers:
-                continue
-            stack.enter_context(
-                LocalizationOverlay(
-                    self.oracle,
-                    gcs,
-                    observers,
-                    show_ranges=visualizer.show_localization_ranges,
-                )
-            )
+        if completed:
+            self._stop_unassigned_vehicles()
+        else:
+            self.stop()
 
     def _record_outcome(
         self, completed: bool | None, timeout: float | None, t0: float
@@ -481,8 +474,11 @@ class Simulator(Generic[VehT]):
         process of a visible terminal), the same way (`terminate_marked`).
 
         Only this run is touched: another kernel's simulation, and any process the
-        simulator did not start, keep running.
+        simulator did not start, keep running. Calling it again does nothing.
         """
+        if self._stopped:
+            return
+        self._stopped = True
         # Release the Oracle's in-process sockets before hunting port holders;
         # the clock's too, in case the launch failed before the Oracle got it.
         self.oracle.close()
