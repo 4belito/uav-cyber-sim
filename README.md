@@ -52,6 +52,28 @@ To support this evolving ecosystem, UAV-CYBER-SIM offers a comprehensive testbed
 
 ---
 
+## Reproducible Runs
+
+By default every process (ArduPilot SITL, onboard logic, ground stations, the
+Oracle) runs on its own wall clock, so two runs of the same scenario differ
+slightly. Pass a `seed` and the run becomes reproducible: the same scenario and
+the same seed give bit-identical data, however loaded the machine is.
+
+```python
+simulator = Simulator(oracle=orac, visualizer=novis, seed=42)
+```
+
+A conductor clock steps every process together (`clock_step_s`, default 10 ms),
+and the seed sets ArduPilot's sensor noise and every other random source of the
+run. Seeded runs need the project's ArduPilot fork (the `ardupilot/` submodule)
+and work headless or with QGroundControl as a view-only display. Gazebo, MITM
+attacks and the Doppler game are not supported yet. See
+[`2-simple_sim_iris.ipynb`](2-simple_sim_iris.ipynb) for a walkthrough and
+[Timing and Reproducibility](docs/context/timing-and-reproducibility.md) for
+the design.
+
+---
+
 ## Cyberattack Scenarios
 
 UAV-CYBER-SIM ships a library of adversarial scenarios for studying how multi-UAV

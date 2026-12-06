@@ -3,8 +3,7 @@
 `Simulator(seed=N)` makes a run reproducible: the same scenario and seed give
 bit-identical data, whatever the machine load or wall pacing. `seed=None` (the
 default) keeps the free-running mode, where every process runs on wall time,
-exactly as before. Notebook `19-reproducibility_clock_gate.ipynb` demonstrates
-it.
+exactly as before. Notebook `2-simple_sim_iris.ipynb` introduces it.
 
 ## Why free runs differ
 
