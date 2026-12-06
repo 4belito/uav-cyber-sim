@@ -7,10 +7,12 @@ import logging
 import math
 import threading
 import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import zmq
 
+from simulator.clock.zmq_link import EpochReceiver, EpochSender
 from simulator.config import SimPort, VehPort
 from simulator.entities.riddata import RIDData, RIDFrame, RIDReception
 from simulator.helpers.connections import create_zmq_socket, wait_for_ack
@@ -23,6 +25,15 @@ if TYPE_CHECKING:
 
     from simulator.entities.spoof_profile import SpoofProfile
     from simulator.helpers.logging.data_logger import DataLogger
+
+
+@dataclass(frozen=True)
+class _ClockedLinks:
+    """The RID manager's sockets as stepped links (seeded runs)."""
+
+    rid_out: EpochSender
+    adsb_out: EpochSender
+    rid_in: EpochReceiver[RIDReception]
 
 
 class RIDManager:
@@ -92,6 +103,11 @@ class RIDManager:
 
         # Background threads
         self._threads: list[threading.Thread] = []
+
+        # Seeded runs only (built by `start_sync`): the same sockets, flushed
+        # at every clock step.
+        self._links: _ClockedLinks | None = None
+        self._inbox: list[RIDReception] = []
 
         # Dataset log (JSONL)
         self.logger = data_logger
@@ -184,27 +200,80 @@ class RIDManager:
         while not self._stop.is_set():
             try:
                 reception: RIDReception = sock.recv_pyobj()  # type: ignore
-                rid = reception.beacon
-                self._latest[rid.sysid] = rid
-                logging.debug(f"Uav {self.sysid} received RID: {rid.sysid}")
-                beacon = rid_to_adsb_beacon(rid)
-                self._adsb_out_sock.send_pyobj(beacon)  # type: ignore
-                if self.on_reception is not None:
-                    self.on_reception(reception)
-
-                if self.logger:
-                    self.logger.write(
-                        {
-                            "type": "rid_in",
-                            "other_sysid": rid.sysid,
-                            "data": make_json_safe(reception.to_dict()),
-                        }
-                    )
+                self._handle_reception(reception)
             except zmq.Again:
                 time.sleep(0.001)
                 continue
             except Exception as e:
                 logging.error(f"RID receiver error: {e}")
+
+    def _handle_reception(self, reception: RIDReception) -> None:
+        """Keep one received beacon, pass it to ADS-B and `on_reception`, log it."""
+        rid = reception.beacon
+        self._latest[rid.sysid] = rid
+        logging.debug(f"Uav {self.sysid} received RID: {rid.sysid}")
+        beacon = rid_to_adsb_beacon(rid)
+        self._adsb_out_sock.send_pyobj(beacon)  # type: ignore
+        if self.on_reception is not None:
+            self.on_reception(reception)
+
+        if self.logger:
+            self.logger.write(
+                {
+                    "type": "rid_in",
+                    "other_sysid": rid.sysid,
+                    "data": make_json_safe(reception.to_dict()),
+                }
+            )
+
+    # -- seeded runs: stepped by the clock instead of threads ------------------
+
+    def start_sync(self) -> None:
+        """Before the clock: let subscribers prove their subscriptions are live."""
+        links = self._clocked()
+        links.rid_out.start_sync()
+        links.adsb_out.start_sync()
+
+    def wait_sync(self, stopping: Callable[[], bool]) -> bool:
+        """Before the clock: block until the Oracle's relay is heard (True)."""
+        return self._clocked().rid_in.wait_sync(stopping)
+
+    def stop_sync(self) -> None:
+        """At the first step: the sockets are the step loop's alone from now on."""
+        if self._links is not None:
+            self._links.rid_out.stop_sync()
+            self._links.adsb_out.stop_sync()
+
+    def drain(self, prev_act_us: int | None) -> None:
+        """Read every beacon the Oracle relayed up to its last ACT."""
+        self._inbox.extend(self._clocked().rid_in.drain(prev_act_us))
+
+    def act(self, now_s: float) -> None:
+        """Handle what `drain` read, as the receive thread would have."""
+        inbox, self._inbox = self._inbox, []
+        for reception in inbox:
+            try:
+                self._handle_reception(reception)
+            except Exception as e:
+                logging.error(f"RID receiver error: {e}")
+
+    def mark(self, now_us: int, closing: bool = False) -> None:
+        """End this ACT on both outgoing links (`closing`: and close them)."""
+        links = self._clocked()
+        for sender in (links.rid_out, links.adsb_out):
+            sender.mark(now_us)
+            if closing:
+                sender.close_link(now_us)
+
+    def _clocked(self) -> _ClockedLinks:
+        """Return the stepped links, building them on first use."""
+        if self._links is None:
+            self._links = _ClockedLinks(
+                rid_out=EpochSender(self._out_sock),
+                adsb_out=EpochSender(self._adsb_out_sock),
+                rid_in=EpochReceiver(self._in_sock, f"RID in {self.sysid}"),
+            )
+        return self._links
 
     def _build_rid(self, payload: dict[str, str | float | int]) -> RIDData:
         lat = cast("int", payload.get("lat"))

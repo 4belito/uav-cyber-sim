@@ -23,14 +23,32 @@ import folium
 from IPython.display import display  # type: ignore
 from pymavlink.dialects.v20 import ardupilotmega as mavlink2
 
-from simulator.config import QGC_PATH, Color, SimPort
+from simulator.config import (
+    QGC_PATH,
+    QGC_VIEW_PARAMS_PATH,
+    Color,
+    Firmware,
+    SimPort,
+    VehPort,
+)
 from simulator.entities import SimVehicle, Vehicle
+from simulator.external.sitl import resolve_sitl_build
 from simulator.helpers.connections.mavlink.customtypes.mission import MissionLoader
+from simulator.helpers.math import connection_id
 from simulator.helpers.processes import create_process
 from simulator.planner.plans.auto import AutoPlan
+from simulator.visualizer.QGroundControl.param_snapshot import (
+    ParamValue,
+    snapshot_params,
+)
+from simulator.visualizer.QGroundControl.relay import ViewerRelay
 from simulator.visualizer.visualizer import Visualizer
 
 if TYPE_CHECKING:
+    from pymavlink.dialects.v20.ardupilotmega import (
+        MAVLink_mission_item_message as ItemMsg,
+    )
+
     from simulator.helpers.coordinates import (
         GRA,
         GRAPose,
@@ -106,6 +124,9 @@ class QGC(Visualizer[QGCVehicle]):
     for monitoring and interacting with multiple UAVs. It automatically updates the
     QGroundControl.ini file to add or remove TCP link configurations.
 
+    With `read_only` (set by a seeded `Simulator`) QGC only watches: SITL keeps
+    its SERIAL1 as a TCP listener (`ARP_SERIAL1`) and a one-way `ViewerRelay`
+    carries it to QGC, dropping everything QGC sends.
     """
 
     def __init__(
@@ -118,6 +139,12 @@ class QGC(Visualizer[QGCVehicle]):
         # sysid -> MISSION_COUNT.count (home included) once its AutoPlan is up
         self.expected_counts: dict[int, int] = {}
         self.mission_wait_s = mission_wait_s
+        # sysid -> mission file of its AutoPlan (served by the read-only relay)
+        self.mission_paths: dict[int, str] = {}
+        # sysid -> (SITL frame, firmware, parameter files): the relay's snapshot
+        self.sitl_inputs: dict[int, tuple[str, Firmware, list[str]]] = {}
+        self.read_only = False
+        self._relay: ViewerRelay | None = None
 
     @property
     def name(self) -> str:
@@ -125,8 +152,23 @@ class QGC(Visualizer[QGCVehicle]):
         return "QGroundControl"
 
     def add_sitl_args(self, vehicle: SimVehicle) -> list[str]:
-        """Add QGroundControl telematry serial port."""
+        """
+        Add QGroundControl telematry serial port.
+
+        Read-only: SERIAL1 is a TCP listener on `base_port + 2` (`tcp:2`, also
+        SITL's default, stated so `ARP_SERIAL1` never rests on a default) that
+        the relay reads; `--active-serial 1` (fork option) makes ArduPilot treat
+        it as an active link although it never receives anything, so it also
+        gets the broadcasts sent only to active links (parameter changes,
+        COLLISION). Free runs: SERIAL6 sends to QGC directly (two-way).
+        """
+        if self.read_only:
+            return ["--serial1", "tcp:2", "--active-serial", "1"]
         return ["--serial6", f"udpclient:127.0.0.1:{SimPort.QGC_TELEM}"]
+
+    def sitl_param_files(self, vehicle: SimVehicle) -> list[str]:
+        """Read-only: stream rates on SERIAL1, since QGC's requests are dropped."""
+        return [str(QGC_VIEW_PARAMS_PATH)] if self.read_only else []
 
     def gra_home(self, vehicle: SimVehicle) -> GRAPose:
         """Return the home position for a given Vehicle."""
@@ -146,13 +188,62 @@ class QGC(Visualizer[QGCVehicle]):
         same read QGC makes) until it matches the mission file, then frees the
         port and starts QGC, whose first download then finds the mission.
         Without `AutoPlan` vehicles QGC starts at once.
+
+        Read-only: the relay serves each mission from its file, so there is
+        nothing to wait for (and the poll, which talks to SITL, must not run).
         """
+        if self.read_only:
+            self._start_relay(port_offsets)
+            self._launch_qgc()
+            return
         if not self._pending_missions():
             self._launch_qgc()
             return
         threading.Thread(
             target=self._launch_after_uploads, name="qgc-launcher", daemon=True
         ).start()
+
+    def _start_relay(self, port_offsets: dict[int, int]) -> None:
+        """Start the one-way relay for every vehicle still registered."""
+        links: dict[int, tuple[int, list[ItemMsg], list[ParamValue]]] = {}
+        for sysid in self.vehicles:
+            items: list[ItemMsg] = []
+            path = self.mission_paths.get(sysid)
+            if path is not None:
+                mission = MissionLoader(connection_id(sysid), 1)
+                items = [mission.wp(i) for i in range(mission.load(path))]
+            port = VehPort.ARP_SERIAL1 + port_offsets[sysid]
+            params = self._vehicle_params(sysid)
+            links[connection_id(sysid)] = (port, items, params)
+        self._relay = ViewerRelay(links, ("127.0.0.1", int(SimPort.QGC_TELEM)))
+        self._relay.start()
+
+    def _vehicle_params(self, sysid: int) -> list[ParamValue]:
+        """
+        Return the parameters the relay shows QGC for `sysid`.
+
+        The snapshot of its SITL build and parameter stack, with its own
+        `MAV_SYSID`. If the snapshot fails, `MAV_SYSID` alone: QGC then still
+        draws the mission but opens "Vehicle Setup" (click Back for the map).
+        """
+        mav_sysid = ParamValue("MAV_SYSID", float(connection_id(sysid)), 4)
+        frame, firmware, parms = self.sitl_inputs[sysid]
+        try:
+            binary, model, defaults = resolve_sitl_build(frame, firmware)
+            stack = [*defaults, *parms, str(QGC_VIEW_PARAMS_PATH)]  # as SITL's
+            params = snapshot_params(binary, model, stack)
+        except Exception:
+            logging.exception(
+                f"🗺️  Vehicle {sysid}: no parameter snapshot; QGC gets MAV_SYSID only"
+            )
+            return [mav_sysid]
+        return [mav_sysid if p.name == "MAV_SYSID" else p for p in params]
+
+    def stop(self) -> None:
+        """Stop the read-only relay, if one runs."""
+        if self._relay is not None:
+            self._relay.stop()
+            self._relay = None
 
     def _pending_missions(self) -> dict[int, int]:
         """Return the expected mission counts of the vehicles still registered."""
@@ -224,8 +315,7 @@ class QGC(Visualizer[QGCVehicle]):
                     ):
                         del pending[sysid]
                         logging.info(
-                            f"🗺️  Vehicle {sysid}: mission on board "
-                            f"({msg.count} items)"
+                            f"🗺️  Vehicle {sysid}: mission on board ({msg.count} items)"
                         )
         finally:
             sock.close()
@@ -282,9 +372,16 @@ class QGC(Visualizer[QGCVehicle]):
                 )
             )
         self.markers.extend(mtraj)
+        self.sitl_inputs[vehicle.sysid] = (
+            vehicle.model(self.name),
+            vehicle.model.firmware,
+            vehicle.parms,
+        )
         if isinstance(vehicle.plan, AutoPlan):
             item_count = MissionLoader().load(vehicle.plan.mission_path)
             self.expected_counts[vehicle.sysid] = item_count
+            self.mission_paths[vehicle.sysid] = vehicle.plan.mission_path
         else:
             self.expected_counts.pop(vehicle.sysid, None)
+            self.mission_paths.pop(vehicle.sysid, None)
         return QGCVehicle(home=home, marker_traj=mtraj, model=vehicle.model)

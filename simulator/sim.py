@@ -9,10 +9,24 @@ import json
 import logging
 import os
 import socket
+import subprocess
 import time
 from contextlib import ExitStack
+from datetime import UTC, datetime
+from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Generic
 
+from simulator.clock import ClockSettings, Conductor, Role
+from simulator.clock.participants import (
+    ORACLE_PID,
+    ClockConfig,
+    VehRole,
+    derive_seed,
+    gcs_pids,
+    sitl_gate_arg,
+    vehicle_participants,
+    vehicle_pid,
+)
 from simulator.config import (
     ARDU_LOGS_PATH,
     DATA_PATH,
@@ -37,16 +51,31 @@ from simulator.helpers.processes import (
     terminate_groups,
     terminate_marked,
 )
-from simulator.runtime.manifest import RunManifest, build_manifest, write_manifest
+from simulator.runtime.manifest import (
+    RunManifest,
+    build_manifest,
+    clock_manifest,
+    write_manifest,
+)
 from simulator.runtime.vehicle_launcher import launch_vehicle
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Sequence
+    from pathlib import Path
     from subprocess import Popen
 
-    from simulator.configs.gcs import GCSVehicleConfig
+    from simulator.configs import GCSConfig, GCSVehicleConfig, LogicConfig
     from simulator.oracle import Oracle
     from simulator.visualizer import Visualizer
+
+# Keys of the streams derived from a seeded run's master seed (`derive_seed`).
+_SITL_SEED_KEY = 1  # + sysid: each SITL's sensor noise
+_NOISE_SEED_KEY = 2  # the Oracle's Remote ID channel noise
+
+# Seeded runs' default SITL start time. Without `--start-time` SITL takes its
+# GPS date and time from the host clock at launch, so same-seed runs would
+# report different dates (SYSTEM_TIME, GPS time).
+SEEDED_START_TIME = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class Simulator(Generic[VehT]):
@@ -85,7 +114,27 @@ class Simulator(Generic[VehT]):
         suppress_output: list[SimProcess] | None = None,
         verbose: int = 1,
         speedup: float = 1.0,
+        seed: int | None = None,
+        clock_step_s: float = 0.01,
+        start_time: datetime | None = None,
     ):
+        """
+        Configure how the scenario held by `oracle` is executed.
+
+        `seed` makes the run reproducible: the same scenario and seed give the
+        same data, however loaded the host is and whatever `speedup`. Every
+        process then follows one shared sim clock (`simulator.clock`), stepped
+        `clock_step_s` at a time — each message between two processes takes
+        exactly one step — and the seed sets ArduPilot's sensor noise and the
+        Oracle's channel noise. `None` (the default) runs free, on the wall
+        clock, exactly as before. `speedup` only paces a seeded run.
+
+        `start_time` is the date and time the vehicles' GPS reports at launch,
+        e.g. `datetime(2026, 1, 1, tzinfo=UTC)`; it must carry a timezone (a
+        naive one would mean different instants on different machines). Seeded
+        runs default to `SEEDED_START_TIME`, so it is the same every run; free
+        runs default to the host clock, as before.
+        """
         if terminals is None:
             terminals = []
         if suppress_output is None:
@@ -100,6 +149,16 @@ class Simulator(Generic[VehT]):
         self.orc_port_offset: int
         self.verbose = verbose
         self.speedup = speedup  # SITL clock multiplier: how fast, not what
+        self.seed = seed
+        self.clock_step_us = round(clock_step_s * 1e6)
+        if start_time is not None and start_time.tzinfo is None:
+            raise ValueError(
+                "start_time needs a timezone, e.g. datetime(2026, 1, 1, tzinfo=UTC)"
+            )
+        if start_time is None and seed is not None:
+            start_time = SEEDED_START_TIME
+        self.start_time = start_time
+        self.conductor: Conductor | None = None
         self.manifest: RunManifest | None = None
         setup_logging(
             LOGS_PATH / f"{self.oracle_name}.log", verbose=verbose, console_output=True
@@ -128,17 +187,29 @@ class Simulator(Generic[VehT]):
         kept), so each launch writes a fresh, unmixed set; the scenario is
         recorded in `data/manifest.json`.
         """
+        if self.seed is not None:
+            self._check_seeded_scenario()
+        from simulator.visualizer.QGroundControl.qgc import QGC
+
+        if isinstance(self.visualizer, QGC):
+            # Seeded: QGC only watches, through a one-way relay (no SITL input).
+            self.visualizer.read_only = self.seed is not None
         self._prepare_run()
+        orc_ports = [SimPort.ORC_DONE]
+        veh_ports = self.veh_base_ports
+        if self.seed is not None:
+            orc_ports.append(SimPort.ORC_CLOCK)
+            veh_ports = [*veh_ports, VehPort.ADSB_SERIAL5]
         self.orc_port_offset = self._find_port_offsets(
-            [SimPort.ORC_DONE], 1, {int(SimPort.QGC_TELEM)}
+            orc_ports, 1, {int(SimPort.QGC_TELEM)}
         )[0]
         sim_ports = {
             int(SimPort.QGC_TELEM),
-            SimPort.ORC_DONE + self.orc_port_offset,
+            *(port + self.orc_port_offset for port in orc_ports),
         }
         self._sync_visualizer()
         port_offsets = self._find_port_offsets(
-            self.veh_base_ports, len(self.oracle.vehicles), sim_ports
+            veh_ports, len(self.oracle.vehicles), sim_ports
         )
         port_offsets_dict: dict[int, int] = {}
         for sysid, offset in zip(
@@ -147,17 +218,88 @@ class Simulator(Generic[VehT]):
             port_offsets_dict[sysid] = offset
             self.oracle.vehicles[sysid].port_offset = offset
         self._assign_telem_ports()
+        if self.seed is not None:
+            self.conductor = self._open_conductor()
         self._save_logic_configs()
         self._save_gcs_configs()
         self.visualizer.launch(port_offsets_dict)
         self._launch_gcses()
         self._launch_unassigned_vehicles()
         # Wired up here: the Oracle's dependencies exist only now.
-        self.oracle.bind(self.gra_origin, port_offset=self.orc_port_offset)
+        noise_seed = 0
+        if self.seed is not None:
+            noise_seed = (
+                derive_seed(self.seed, _NOISE_SEED_KEY)
+                if self.oracle.seed is None
+                else self.oracle.seed
+            )
+        self.oracle.bind(
+            self.gra_origin,
+            port_offset=self.orc_port_offset,
+            conductor=self.conductor,
+            noise_seed=noise_seed,
+        )
         self.manifest = build_manifest(
             self.oracle, visualizer=self.visualizer.name, speedup=self.speedup
         )
+        if self.seed is not None:
+            self.manifest["clock"] = clock_manifest(
+                self.seed, self.clock_step_us / 1e6, self.start_time
+            )
         write_manifest(self.manifest)
+
+    # -- seeded runs ---------------------------------------------------------
+
+    def _check_seeded_scenario(self) -> None:
+        """Reject, before anything starts, what a seeded run cannot clock yet."""
+        from simulator.localization.game.observer import ObserverGame
+        from simulator.planner.plans.game import GamePlan
+
+        unsupported: list[str] = []
+        if self.visualizer.name == "Gazebo":
+            unsupported.append("the Gazebo visualizer (no Gazebo clock gate yet)")
+        if self.oracle.network_sim:
+            unsupported.append("Oracle(network_sim=True)")
+        for sysid, veh in sorted(self.oracle.vehicles.items()):
+            if veh.mitm is not None:
+                unsupported.append(f"vehicle {sysid}'s MITM proxy")
+            if isinstance(veh.plan, GamePlan):
+                unsupported.append(f"vehicle {sysid}'s GamePlan")
+        for name, gcs in self.oracle.gcss.items():
+            if any(isinstance(spec, ObserverGame) for spec in gcs.controllers):
+                unsupported.append(f"GCS {name}'s ObserverGame controller")
+        if unsupported:
+            raise NotImplementedError(
+                "A seeded (reproducible) run does not support yet: "
+                + "; ".join(unsupported)
+                + ". Run it with seed=None."
+            )
+
+    def _open_conductor(self) -> Conductor:
+        """Bind the run's clock; `Oracle.run` drives it."""
+        expected: dict[int, Role] = {ORACLE_PID: Role.SOFTWARE}
+        for sysid in self.oracle.vehicles:
+            expected.update(vehicle_participants(sysid))
+        for pid in gcs_pids(self.oracle.gcss).values():
+            expected[pid] = Role.SOFTWARE
+        settings = ClockSettings(step_us=self.clock_step_us, speedup=self.speedup)
+        conductor = Conductor(
+            expected,
+            port=SimPort.ORC_CLOCK + self.orc_port_offset,
+            settings=settings,
+        )
+        logging.info(
+            f"🎲 Seeded run (seed {self.seed}): {len(expected)} processes on one "
+            f"clock, {self.clock_step_us / 1000:g} ms steps"
+        )
+        return conductor
+
+    def _clock_config(self, pid: int) -> ClockConfig:
+        """Return what process `pid` needs to join this run's clock."""
+        if self.conductor is None:
+            raise RuntimeError("not a seeded run")
+        host, port = self.conductor.address
+        return {"host": host, "port": port, "pid": pid, "step_us": self.clock_step_us}
 
     def _prepare_run(self) -> None:
         """Validate configuration and prepare a clean run environment."""
@@ -335,8 +477,12 @@ class Simulator(Generic[VehT]):
         Only this run is touched: another kernel's simulation, and any process the
         simulator did not start, keep running.
         """
-        # Release the Oracle's in-process sockets before hunting port holders.
+        # Release the Oracle's in-process sockets before hunting port holders;
+        # the clock's too, in case the launch failed before the Oracle got it.
         self.oracle.close()
+        if self.conductor is not None:
+            self.conductor.close()
+        self.visualizer.stop()
         n = stop_registered(owners={os.getpid()})
         self.unassigned_procs.clear()
         terminate_marked(owners={os.getpid()})
@@ -395,11 +541,11 @@ class Simulator(Generic[VehT]):
         self.logic_dir.mkdir(parents=True, exist_ok=True)
         for sysid, veh in self.oracle.vehicles.items():
             home_heading = self.visualizer.gra_home(veh).heading
-            logic_config = {
+            logic_config: LogicConfig = {
                 "sysid": sysid,
                 "gra_origin_dict": self.gra_origin.unpose()._asdict(),
                 "home_heading": home_heading,
-                "veh_port_offset": veh.port_offset,
+                "veh_port_offset": veh.port_offset_required,
                 "oracle_port_offset": self.orc_port_offset,
                 "plan_spec": veh.plan.get_spec().to_dict(),
                 "mitm": veh.mitm is not None,
@@ -408,6 +554,10 @@ class Simulator(Generic[VehT]):
                 "spoof": veh.spoof_spec(),
                 "report_rid_rx": veh.report_rid_rx,
             }
+            if self.conductor is not None:
+                pid = vehicle_pid(sysid, VehRole.LOGIC)
+                logic_config["clock"] = self._clock_config(pid)
+                logic_config["owned_by_gcs"] = veh.owner_gcs is not None
             config_path = self.logic_dir / f"logic_config_{sysid}.json"
             with config_path.open("w") as f:
                 json.dump(logic_config, f, indent=2)
@@ -430,7 +580,7 @@ class Simulator(Generic[VehT]):
                         owner=veh.owner_gcs is gcs,
                     )
                 )
-            gcs_config = {
+            gcs_config: GCSConfig = {
                 "name": gcs_name,
                 "oracle_port_offset": self.orc_port_offset,
                 "record_positions": gcs.record_positions,
@@ -441,6 +591,9 @@ class Simulator(Generic[VehT]):
                 # For resolving an intervention's ENU waypoints to geodetic targets.
                 "gra_origin": self.gra_origin.unpose()._asdict(),
             }
+            if self.conductor is not None:
+                pid = gcs_pids(self.oracle.gcss)[gcs_name]
+                gcs_config["clock"] = self._clock_config(pid)
 
             config_path = self.gcs_dir / f"gcs_config_{gcs_name}.json"
             with config_path.open("w") as f:
@@ -506,6 +659,11 @@ class Simulator(Generic[VehT]):
         frame = veh.model(self.visualizer.name)
         firmware = veh.model.firmware
         binary, sitl_model, default_params = resolve_sitl_build(frame, firmware)
+        # Seeded: SERIAL5 reaches the ADS-B injector over TCP (ADSB_SERIAL5),
+        # not through a socat PTY pair.
+        serial5 = f"uart:/tmp/adsb_{sysid}_ardupilot:57600"
+        if self.conductor is not None:
+            serial5 = f"tcpclient:127.0.0.1:{VehPort.ADSB_SERIAL5 + port_offset}"
         arp_cmd = [
             str(binary),
             "--model",
@@ -521,11 +679,34 @@ class Simulator(Generic[VehT]):
             "--sim-address=127.0.0.1",
             "--home",
             self.visualizer.gra_home(veh).to_str(),
-            f"--serial5=uart:/tmp/adsb_{sysid}_ardupilot:57600",
+            f"--serial5={serial5}",
             "--defaults",
-            ",".join(default_params + veh.parms),
+            ",".join(
+                default_params + veh.parms + self.visualizer.sitl_param_files(veh)
+            ),
         ]
+        socat_cmd = (
+            f"socat -d -d"
+            f" pty,raw,echo=0,link=/tmp/adsb_{sysid}_ardupilot"
+            f" pty,raw,echo=0,link=/tmp/adsb_{sysid}_injector"
+        )
+        adsb_clock_arg = ""
+        if self.conductor is not None and self.seed is not None:
+            # Seeded: SITL joins the clock, with its own sensor-noise seed.
+            _require_fork_options(binary)
+            gate = self._clock_config(vehicle_pid(sysid, VehRole.SITL))
+            sitl_seed = derive_seed(self.seed, _SITL_SEED_KEY, sysid)
+            arp_cmd += [
+                f"--clock-gate={sitl_gate_arg(gate)}",
+                f"--seed={sitl_seed}",
+            ]
+            socat_cmd = ""
+            adsb_clock = self._clock_config(vehicle_pid(sysid, VehRole.ADSB))
+            adsb_clock_arg = f" --clock '{json.dumps(adsb_clock)}'"
 
+        if self.start_time is not None:
+            # SITL takes UNIX seconds.
+            arp_cmd.append(f"--start-time={int(self.start_time.timestamp())}")
         arp_cmd.extend(self.visualizer.add_sitl_args(veh))
         logic_config_path = str(self.logic_dir / f"logic_config_{sysid}.json")
         mitm_strategy = veh.mitm
@@ -561,18 +742,39 @@ class Simulator(Generic[VehT]):
                 f' --config-path "{logic_config_path}"'
                 f" --verbose {self.verbose}"
             ),
-            "socat_cmd": (
-                f"socat -d -d"
-                f" pty,raw,echo=0,link=/tmp/adsb_{sysid}_ardupilot"
-                f" pty,raw,echo=0,link=/tmp/adsb_{sysid}_injector"
-            ),
+            "socat_cmd": socat_cmd,
             "adsb_cmd": (
                 f"python3 -m simulator.adsb_injector"
                 f" --sysid {sysid}"
                 f" --port-offset {port_offset}"
+                f"{adsb_clock_arg}"
                 f" --verbose {self.verbose}"
             ),
             "mitm": mitm_enabled,
             "mitm_cmd": mitm_cmd,
         }
         return veh_config
+
+
+@cache
+def _require_fork_options(binary: Path) -> None:
+    """
+    Fail early if a SITL binary predates the fork's seeded-run options.
+
+    `--clock-gate` (every seeded run) and `--active-serial` (QGC view-only)
+    come from the same ArduPilot fork patch, so both are checked together.
+    """
+    try:
+        out = subprocess.run(
+            [str(binary), "--help"], capture_output=True, text=True, timeout=10
+        )
+        usage = out.stdout + out.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Cannot run SITL binary {binary}: {exc}") from exc
+    missing = [opt for opt in ("--clock-gate", "--active-serial") if opt not in usage]
+    if missing:
+        raise RuntimeError(
+            f"{binary} has no {', '.join(missing)} option, which a seeded run "
+            "needs: rebuild it from the ArduPilot fork (e.g. `./waf build "
+            "--target bin/arducopter` in ardupilot/)."
+        )

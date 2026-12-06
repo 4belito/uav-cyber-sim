@@ -62,14 +62,22 @@ class MAVConnection(Protocol):
         blocking: bool | None = ...,
     ) -> mavlink.MAVLink_command_ack_message | None: ...
 
+    @overload
+    def recv_match(
+        self,
+        type: Literal["PARAM_VALUE"],
+        timeout: float | None = ...,
+        blocking: bool | None = ...,
+    ) -> mavlink.MAVLink_param_value_message | None: ...
+
     def recv_msg(self) -> mavlink.MAVLink_message | None:
         """Receive the next MAVLink message (non-blocking)."""
 
     def write(self, data: bytes) -> None:
         """Send raw MAVLink-encoded bytes through the connection."""
 
-    def wait_heartbeat(self) -> None:
-        """Block until a heartbeat is received."""
+    def wait_heartbeat(self, timeout: float | None = None) -> None:
+        """Block until a heartbeat is received (or `timeout` seconds pass)."""
 
     def set_mode(self, mode: int) -> None:
         """Set the UAV flight mode."""

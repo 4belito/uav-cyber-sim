@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 if TYPE_CHECKING:
+    from simulator.clock.participants import ClockConfig
     from simulator.helpers.processes import SimProcesses
 
 
@@ -29,7 +30,8 @@ class GCSVehicleConfig(TypedDict):
 
     - `ardupilot_cmd` — the ArduPilot SITL binary.
     - `logic_cmd` — `simulator.logic`, the per-vehicle MAVLink proxy / plan runner.
-    - `socat_cmd` — the pty pair bridging SITL's serial to the ADS-B injector.
+    - `socat_cmd` — the pty pair bridging SITL's serial to the ADS-B injector;
+      `""` in a seeded run, where the injector reaches SITL over TCP.
     - `adsb_cmd` — `simulator.adsb_injector`, injects nearby traffic.
     - `mitm_cmd` — `simulator.mitm` when a MITM is interposed, else `""`.
 
@@ -70,6 +72,9 @@ class GCSConfig(TypedDict):
     - `suppress` — which subprocesses have their stdout/stderr discarded.
     - `controllers` — the GCS's serialized `ControllerSpec`s (each tagged by
       `kind`), in the order they are built (see `SimGCS.controllers`).
+    - `gra_origin` — the run's geodetic origin (`lat`, `lon`, `alt`), for
+      resolving an intervention's ENU waypoints to geodetic targets.
+    - `clock` — seeded runs only: the conductor and this GCS's participant id.
     """
 
     name: str
@@ -79,3 +84,5 @@ class GCSConfig(TypedDict):
     terminals: SimProcesses
     suppress: SimProcesses
     controllers: list[dict[str, Any]]
+    gra_origin: dict[str, float]
+    clock: NotRequired[ClockConfig]

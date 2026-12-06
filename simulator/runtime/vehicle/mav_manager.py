@@ -68,6 +68,8 @@ class MAVLinkManager(threading.Thread):
         # loop may send its own reports (`send_to_gcs`); one writer at a time.
         self._gcs_lock = threading.Lock()
         self._epoch_logged = False
+        # Seeded runs only: messages read in DRAIN, handled in ACT.
+        self._inbox: list[tuple[mavlink.MAVLink_message, float]] = []
 
     def run(self) -> None:
         """Continuously read messages and update state until stopped."""
@@ -77,32 +79,49 @@ class MAVLinkManager(threading.Thread):
                 time_received = time.time()
                 if msg is None:
                     continue
-                if msg.get_type().startswith("UNKNOWN"):
-                    msg = decode_unknown_message(msg)
-
-                # Only the autopilot's HEARTBEAT (srcComponent 1) belongs in
-                # state; ignore echoed GCS/logic beats routed back by ArduPilot.
-                if msg.get_type() == "HEARTBEAT" and msg.get_srcComponent() != 1:
-                    continue
-
-                self.state.update(msg)
-                if not self._epoch_logged:
-                    self._log_sim_epoch()
-
-                if msg.get_type() in _GCS_TELEMETRY_TYPES:
-                    self._forward_to_gcs(msg)
-
-                self.data_logger.write(
-                    {
-                        "type": "mavlink_in",
-                        "msg_type": msg.get_type(),
-                        "data": make_json_safe(msg.to_dict()),
-                        "time_received": time_received,
-                    }
-                )
-
+                self._handle(msg, time_received)
             except Exception as exc:
                 logging.error("Router failed: %s", exc)
+
+    def drain(self) -> None:
+        """Seeded runs: read every message SITL has sent so far (no sends)."""
+        while (msg := self.conn.recv_match(blocking=False)) is not None:
+            self._inbox.append((msg, time.time()))
+
+    def act(self, now_s: float) -> None:
+        """Seeded runs: handle what `drain` read, as `run` would have."""
+        inbox, self._inbox = self._inbox, []
+        for msg, time_received in inbox:
+            try:
+                self._handle(msg, time_received)
+            except Exception as exc:
+                logging.error("Router failed: %s", exc)
+
+    def _handle(self, msg: mavlink.MAVLink_message, time_received: float) -> None:
+        """Update state with one SITL message, forward it to the GCS, log it."""
+        if msg.get_type().startswith("UNKNOWN"):
+            msg = decode_unknown_message(msg)
+
+        # Only the autopilot's HEARTBEAT (srcComponent 1) belongs in
+        # state; ignore echoed GCS/logic beats routed back by ArduPilot.
+        if msg.get_type() == "HEARTBEAT" and msg.get_srcComponent() != 1:
+            return
+
+        self.state.update(msg)
+        if not self._epoch_logged:
+            self._log_sim_epoch()
+
+        if msg.get_type() in _GCS_TELEMETRY_TYPES:
+            self._forward_to_gcs(msg)
+
+        self.data_logger.write(
+            {
+                "type": "mavlink_in",
+                "msg_type": msg.get_type(),
+                "data": make_json_safe(msg.to_dict()),
+                "time_received": time_received,
+            }
+        )
 
     def stop(self) -> None:
         """Signal the thread to stop, and write its buffered records to disk."""

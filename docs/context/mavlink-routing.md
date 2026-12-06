@@ -9,19 +9,20 @@ Ports are split into two enums so the two kinds never interleave.
 Names follow `<OWNER>_<CONTENT>`: the process that opens (binds) the port, then
 what it carries. The owner is the listener, except on the ZMQ publish ports
 (`LOGIC_ADSB`, `LOGIC_RID`, `ORC_RID`), where the publisher binds and sends.
+The token `ADSB` names the ADS-B injector (it listens on `ADSB_SERIAL5`).
 
 | Constant | Value | Description |
 |---|---|---|
 | `VehPort.ARP_SERIAL0` | `5760 + offset` | ArduPilot SITL TCP port (Logic ↔ SITL) |
 | `VehPort.LOGIC_ADSB` | `5761 + offset` | ADS-B beacons, ZMQ PUB (Logic → ADS-B injector) |
-| `VehPort.ARP_SERIAL1` | `5762 + offset` | ArduPilot SERIAL1 (TCP, auto-opened by SITL) |
+| `VehPort.ARP_SERIAL1` | `5762 + offset` | ArduPilot SERIAL1 (TCP, auto-opened by SITL); read by the seeded QGC relay |
 | `VehPort.ARP_SERIAL2` | `5763 + offset` | ArduPilot SERIAL2 (TCP, auto-opened by SITL) |
 | `VehPort.LOGIC_RID` | `5764 + offset` | Remote ID, ZMQ PUB (Logic → Oracle) |
 | `VehPort.ORC_RID` | `5765 + offset` | Remote ID, ZMQ PUB (Oracle → Logic) |
 | `VehPort.LOGIC_CMD` | `5766 + offset` | Command listener: owner GCS or MITM → Logic (UDP) |
 | `VehPort.MITM_TELEM` | `5767 + offset` | MITM telemetry listener — only when MITM enabled |
 | `VehPort.MITM_CMD` | `5768 + offset` | MITM command listener — only when MITM enabled |
-| *(spare)* | `5769 + offset` | Unused slot in the vehicle's block |
+| `VehPort.ADSB_SERIAL5` | `5769 + offset` | ADS-B into SITL SERIAL5 (TCP; injector listens, SITL `tcpclient`) — **seeded runs only**, in place of socat |
 
 > Every `VehPort` now sits inside the vehicle's own one-stride-wide block
 > (`5760 + offset` .. `5769 + offset`), MITM included, so one vehicle's ports can
@@ -40,14 +41,15 @@ bind and a TCP listen on the same number do not conflict.
 slot | ours                  | SITL serial (TCP)
  +0  | ARP_SERIAL0   tcp     | SERIAL0
  +1  | LOGIC_ADSB/zmq tcp    | -
- +2  | ARP_SERIAL1   tcp     | SERIAL1
+ +2  | ARP_SERIAL1   tcp     | SERIAL1 (seeded QGC relay)
  +3  | ARP_SERIAL2   tcp     | SERIAL2
  +4  | LOGIC_RID/zmq tcp     | -
- +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by our --serial5=uart:
+ +5  | ORC_RID/zmq   tcp     | SERIAL5 -> freed by --serial5=uart: (free)
+     |                       |   or tcpclient:ADSB_SERIAL5 (seeded)
  +6  | LOGIC_CMD     udp     | SERIAL6
  +7  | MITM_TELEM    udp     | SERIAL7
  +8  | MITM_CMD      udp     | SERIAL8
- +9  | (spare)               | -
+ +9  | ADSB_SERIAL5  tcp     | - (seeded runs only)
 ```
 
 Moving a ZMQ port onto a TCP serial slot, or +6/+7/+8 to a TCP transport, would
@@ -78,8 +80,9 @@ vehicle takes several ports here — one per GCS monitoring it.
 
 | Constant | Value | Description |
 |---|---|---|
-| `SimPort.QGC_TELEM` | `14550` | QGroundControl UDP port — **fixed**, set by QGC itself |
-| `SimPort.ORC_DONE` | `14560` | ZMQ ROUTER/DEALER for the Oracle done signal |
+| `SimPort.QGC_TELEM` | `14550` | QGroundControl UDP port — **fixed**, set by QGC itself. Senders: each SITL (free runs) or the relay (seeded runs) |
+| `SimPort.ORC_DONE` | `14560` | ZMQ ROUTER/DEALER for the Oracle done signal (free runs; seeded runs learn mission end from clock departures) |
+| `SimPort.ORC_CLOCK` | `14561` | Conductor, UDP, every clocked process ↔ Oracle — **seeded runs only** (see `timing-and-reproducibility.md`) |
 
 > Offsets are multiples of `SITL_INSTANCE_STRIDE` (10), so a vehicle's window is
 > exactly wide enough before the next vehicle's begins — which is why
@@ -91,7 +94,7 @@ vehicle takes several ports here — one per GCS monitoring it.
 > **The two groups exclude each other, in both directions.** A port search picks
 > by probing but never *holds* what it picks (the probe socket closes at once)
 > and nothing has launched yet, so probing alone cannot see the other group.
-> `launch()` therefore claims the `SimPort`s **first** — there are only two and
+> `launch()` therefore claims the `SimPort`s **first** — there are only a few and
 > QGC's is immovable — then passes them as `reserved` to the vehicle search,
 > which rejects any offset whose block would touch one. Without this a vehicle's
 > `MITM_TELEM` reaches QGC's 14550 at ~556 vehicles and silently steals it.
@@ -133,13 +136,88 @@ from the GCS to ArduPilot on `ap_conn`. Whitelisted types: `MISSION_COUNT`,
 > **Note:** `LOGIC_CMD` is **not** a heartbeat channel. Logic opens the receiver with
 > `wait_hb=False` so it doesn't block waiting for a heartbeat that will never arrive.
 
-### QGC path (SITL → QGC, direct)
+### QGC path (SITL → QGC, direct; free runs)
 
 ArduPilot is the **UDP client** (`--serial6 udpclient:127.0.0.1:14550`). QGC is the UDP
 server on port 14550. **All SITL instances share the same QGC port.** Logic and QGC are
 independent links — Logic cannot inject messages into the QGC link via ArduPilot.
 
 > **Confidence:** Confirmed from repo (`simulator/visualizer/QGroundControl/qgc.py`, `simulator/config.py`)
+
+### QGC view-only relay (seeded runs)
+
+In the free link, QGC writes into SITL on wall time: heartbeats,
+`REQUEST_DATA_STREAM`, `COMMAND_LONG`, FTP, `PARAM_REQUEST_LIST`, and about 30
+`TERRAIN_DATA` per second per vehicle. That traffic is an unclocked input. In a
+seeded run (`QGC.read_only`, set by `Simulator.launch`), the link is made
+physically one-way, with a relay between SITL and QGC:
+
+```text
+free:    SITL SERIAL6 ──UDP──────────────────────> QGC   (QGC_TELEM)
+seeded:  SITL SERIAL1 ──TCP──> relay ──UDP──────> QGC   (QGC_TELEM)
+             ARP_SERIAL1 + offset
+             (one per vehicle)                    (one for all vehicles)
+```
+
+| Port | Role | Used in |
+|---|---|---|
+| `VehPort.ARP_SERIAL1` | Relay **input**: SITL's SERIAL1 TCP listener, one per vehicle | seeded runs |
+| `SimPort.QGC_TELEM` | QGC's **input**: where QGC receives every vehicle's telemetry | both modes |
+
+
+- **SITL side.** SITL gets `--serial1 tcp:2`, a TCP listener on
+  `ARP_SERIAL1`. That is also SITL's default (`SITL_State.h`), but it is stated
+  explicitly so the port doesn't depend on the default. SERIAL1 is otherwise
+  unused (free runs send to QGC from SERIAL6), so the relay needs no port of
+  its own. SITL also gets `--active-serial 1` (see `ardupilot-sitl.md`).
+  `qgc_view.parm` is added to its `--defaults`, to turn on `MAV2_*` stream
+  rates.
+- **The relay.** `ViewerRelay` (`simulator/visualizer/QGroundControl/relay.py`)
+  is a thread in the Simulator process. It connects to each SERIAL1 and
+  forwards every whole MAVLink packet as one UDP datagram to `QGC_TELEM`, from
+  one socket per vehicle. It **never writes to SITL**.
+- **QGC's input.** Everything QGC sends is dropped, except two reads that the
+  relay answers itself, as the vehicle (`srcSystem = connection_id(sysid)`):
+  - **Mission download** (`MISSION_REQUEST_LIST`, `MISSION_REQUEST(_INT)`),
+    answered from the plan's mission file: the same items Logic uploads.
+    Fence and rally get count 0. So the free mode's mission poll is not needed.
+  - **Parameter download** (`PARAM_REQUEST_LIST`/`_READ`), answered from a
+    snapshot (`param_snapshot.py`, below).
+- **Cleanup.** `Simulator.stop()` stops the relay, and starting a new relay
+  stops a leftover one.
+
+QGC behaviors that forced this design (2026-12-05, QGC + relay runs):
+
+- **QGC downloads the mission only after its parameter download ends.** With no
+  parameter answer, it never asked for the mission (watched for 150 s).
+- **With an incomplete parameter list, QGC opens "Vehicle Setup"** instead of
+  the map: it judges calibration and radio setup from the parameters.
+  Answering only `MAV_SYSID` caused exactly this.
+- **Hence the full parameter snapshot.**
+  - A throwaway SITL runs outside the clock, in a temp dir, on a free instance
+    ≥ 60. It uses the same binary, model and defaults stack, plus
+    `qgc_view.parm`.
+  - It downloads every parameter (1,386 for copter, 1,431 for plane, about
+    2 s).
+  - The list is cached in `~/.cache/uav-cyber-sim/qgc_params/<key>.json`.
+    The key hashes the binary (path, size, mtime) and each defaults file's
+    contents.
+  - Each vehicle gets its own `MAV_SYSID`.
+  - The relay updates its copy from every `PARAM_VALUE` that SITL announces
+    on SERIAL1.
+- **Waypoints appear about 20–30 s after QGC starts**, the time QGC's own
+  startup timeouts take.
+- **Limits:**
+  - QGC shows the *planned* mission, not the one on board (the free link never
+    re-downloads either);
+  - nothing can be commanded from QGC.
+
+Proof: seed 7 with QGC gives the same data files as seed 7 with NoVis, for
+copter and plane. In one copter run, 18,440 packets went to QGC, 1,338 came
+from QGC and were dropped, and nothing reached SITL. `tests/test_qgc_relay.py`
+covers forwarding, the mission and parameter answers, and parameter tracking.
+
+> **Confidence:** Confirmed by runs and screenshots, 2026-12-05
 
 ## Vehicles with Zero, One or Many GCSs
 

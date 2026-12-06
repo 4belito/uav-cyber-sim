@@ -44,6 +44,13 @@ class Visualizer(ABC, Generic[VehT]):
         """Show a static preview visualization."""
         pass
 
+    def stop(self) -> None:
+        """Release what `launch` started in this process (nothing by default)."""
+
+    def sitl_param_files(self, vehicle: SimVehicle) -> list[str]:
+        """Add parameter files stacked last on a vehicle's SITL `--defaults`."""
+        return []
+
     def add_sitl_args(self, vehicle: SimVehicle) -> list[str]:
         """Add optional SITL arguments for a vehicle."""
         return []

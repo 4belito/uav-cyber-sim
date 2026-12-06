@@ -33,17 +33,20 @@ def connect(
     src_sysid: int,
     src_compid: int,
     baud: int = 115200,
+    retries: int = 3,
 ) -> MAVConnection:
     """
     Wrap `mavlink_connection` with a type cast to `MAVConnection`
     to enable clean static typing.
     Pass source_system and source_component to ensure correct sysid assignment.
+    `retries` (pymavlink's default: 3) is how often a TCP connect is retried.
     """
     conn = mavutil.mavlink_connection(  # type: ignore[arg-type]
         device,
         source_system=src_sysid,
         source_component=src_compid,
         baud=baud,
+        retries=retries,
     )
     return cast("MAVConnection", conn)
 
@@ -94,8 +97,14 @@ def create_tcp_conn(
     sys_type: Type = Type.ONBOARD_CONTROLLER,
     ardupilot: Autopilot = Autopilot.GENERIC,
     retry_window: float = 15.0,
+    wait_hb: bool = True,
 ) -> MAVConnection:
-    """Create and in or out connection and wait for geting the hearbeat in."""
+    """
+    Create an in or out connection and wait for the peer's heartbeat.
+
+    Pass wait_hb=False when the peer cannot answer yet: a clock-gated SITL
+    (seeded runs) sends nothing until the clock starts.
+    """
     port = base_port + offset
     device_str = f"tcp{'in' if role == 'server' else ''}:127.0.0.1:{port}"
     is_client = role == "client"
@@ -107,7 +116,8 @@ def create_tcp_conn(
         try:
             conn = connect(device_str, src_sysid, src_compid)
             conn.mav.heartbeat_send(sys_type, ardupilot, 0, 0, 0)
-            conn.wait_heartbeat()
+            if wait_hb:
+                conn.wait_heartbeat()
             return conn
         except Exception as e:
             if not is_client:

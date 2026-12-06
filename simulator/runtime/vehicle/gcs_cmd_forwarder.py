@@ -7,6 +7,8 @@ import threading
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from pymavlink.dialects.v20.ardupilotmega import MAVLink_message
+
     from simulator.helpers.connections import MAVConnection
 
 # Message types the GCS is permitted to send to the vehicle.
@@ -36,6 +38,7 @@ class GCSCommandForwarder(threading.Thread):
         self.src_conn = src_conn
         self.dst_conn = dst_conn
         self._stop_event = threading.Event()
+        self._inbox: list[MAVLink_message] = []  # seeded runs: DRAIN -> ACT
 
     def run(self) -> None:
         """Forward permitted GCS commands until asked to stop."""
@@ -44,11 +47,28 @@ class GCSCommandForwarder(threading.Thread):
                 msg = self.src_conn.recv_match(blocking=True, timeout=0.1)
                 if msg is None:
                     continue
-                if msg.get_type() in GCS_FORWARD_TYPES:
-                    logging.info("GCS→SITL forwarding %s", msg.get_type())
-                    self.dst_conn.mav.send(msg)
+                self._forward(msg)
             except Exception as exc:
                 logging.error("GCSCommandForwarder error: %s", exc)
+
+    def drain(self) -> None:
+        """Seeded runs: read every command received so far (no sends)."""
+        while (msg := self.src_conn.recv_match(blocking=False)) is not None:
+            self._inbox.append(msg)
+
+    def act(self, now_s: float) -> None:
+        """Seeded runs: forward what `drain` read, as `run` would have."""
+        inbox, self._inbox = self._inbox, []
+        for msg in inbox:
+            try:
+                self._forward(msg)
+            except Exception as exc:
+                logging.error("GCSCommandForwarder error: %s", exc)
+
+    def _forward(self, msg: MAVLink_message) -> None:
+        if msg.get_type() in GCS_FORWARD_TYPES:
+            logging.info("GCS→SITL forwarding %s", msg.get_type())
+            self.dst_conn.mav.send(msg)
 
     def stop(self) -> None:
         """Stop the worker and close its GCS command connection."""

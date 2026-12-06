@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import pickle
+import threading
 import time
 from concurrent import futures
 from typing import TYPE_CHECKING, cast
@@ -13,6 +14,8 @@ import pymavlink.dialects.v20.ardupilotmega as mavlink
 import zmq
 from pymavlink import mavutil
 
+from simulator.clock import ClockClient, run_stepped
+from simulator.clock.participants import vehicle_participants
 from simulator.config import (
     DATA_PATH,
     LOGS_PATH,
@@ -40,7 +43,9 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from subprocess import Popen
 
+    from simulator.clock.participants import ClockConfig
     from simulator.configs import GCSVehicleConfig
+    from simulator.control import Controller
     from simulator.helpers.connections import MAVConnection
 
 
@@ -76,9 +81,12 @@ class GCS(ManagedProcess):
         gra_origin: dict[str, float],
         record_positions: bool = True,
         controllers: Sequence[ControllerSpec] = (),
+        clock: ClockConfig | None = None,
     ) -> None:
         super().__init__()
         self.name = name
+        # Seeded runs only: the conductor and this GCS's participant id.
+        self.clock_config = clock
         # Origin for resolving an intervention's ENU waypoints to geodetic targets.
         self.gra_origin = GRA(**gra_origin)
         self.vehicles = vehicles
@@ -116,6 +124,9 @@ class GCS(ManagedProcess):
         self.control = GCSContext(self.name, self.gra_origin, self.sysids[:], cmd_conns)
         for spec in controllers:
             self.control.add(spec)
+
+        # Seeded runs only: the clocked monitor loop (see `_run_seeded`).
+        self._clocked: _ClockedGCS | None = None
         logging.info(f" GCS {self.name} started with {self.n_vehicles} Vehicles")
 
     def run(self) -> None:
@@ -134,7 +145,9 @@ class GCS(ManagedProcess):
 
             # A GCS may monitor no vehicle at all -> nothing to wait for.
             results: list[bool] = []
-            if sysids_snapshot:
+            if self.clock_config is not None:
+                results = self._run_seeded(self.clock_config)
+            elif sysids_snapshot:
                 with futures.ThreadPoolExecutor(
                     max_workers=len(sysids_snapshot)
                 ) as executor:
@@ -154,7 +167,8 @@ class GCS(ManagedProcess):
             else:
                 logging.info("All Vehicles assigned have completed their missions")
 
-            if not self.stopping:
+            # A seeded run tells the Oracle by leaving the clock instead.
+            if not self.stopping and self.clock_config is None:
                 self._done_sock.send_string("DONE")  # type: ignore
                 logging.info("DONE message sent to Oracle")
                 wait_for_ack(self._done_sock, f"GCS {self.name}")
@@ -179,6 +193,8 @@ class GCS(ManagedProcess):
             n = sum(len(p) for p in self.paths.values())
             logging.info(f"{n} positions saved to '{trajectory_file}'")
 
+        if self._clocked is not None:
+            self._clocked.close()
         self._done_sock.close(linger=0)
         self._ctx.term()
 
@@ -208,6 +224,8 @@ class GCS(ManagedProcess):
             mode="receiver",
             src_sysid=255,  # GCS sysid
             src_compid=190,  # GCS component id
+            # Seeded: Logic sends nothing until the clock starts.
+            wait_hb=self.clock_config is None,
         )
         # A monitor-only GCS gets no command channel at all: telemetry and
         # commands are separate connections, and only the owner may command
@@ -231,72 +249,122 @@ class GCS(ManagedProcess):
 
     def _monitor_vehicle(self, sysid: int) -> bool:
         """Monitor a vehicle's mission; return True iff it completed successfully."""
-        role = "👑 Owning" if self.owns[sysid] else "👀 Monitoring"
-        logging.info(f"{role} Vehicle {sysid}")
+        telem_logger = self.start_watching(sysid)
         controllers = self.control.watching(sysid)
         conn = self.conns[sysid]
         # Block on telemetry no longer than the most demanding controller allows.
         timeout = poll_timeout(controllers)
-        # Per-GCS folder: several GCSs may monitor the same vehicle.
-        telem_logger = DataLogger(path=DATA_PATH / "gcs_msgs" / self.name, sysid=sysid)
         success = True
         try:
             while not self.stopping:
                 msg = conn.recv_match(blocking=True, timeout=timeout)
-                if msg is not None:
-                    msg_type = msg.get_type()
-
-                    telem_logger.write(
-                        {
-                            "type": "mavlink_in",
-                            "msg_type": msg_type,
-                            "data": msg.to_dict(),
-                            "time_received": time.time(),
-                        }
-                    )
-                    for controller in controllers:
-                        controller.feed(sysid, msg)
-
-                    if self.record_positions and msg_type == "GLOBAL_POSITION_INT":
-                        pos = cast("mavlink.MAVLink_global_position_int_message", msg)
-                        # lat/lon 0,0 == no EKF fix yet (would plot ~3000 km out).
-                        if not (pos.lat == 0 and pos.lon == 0):
-                            self.paths[sysid].append(
-                                GRA.from_global_int(pos.lat, pos.lon, pos.relative_alt)
-                            )
-
-                    if msg_type == "STATUSTEXT":
-                        statustext = cast("mavlink.MAVLink_statustext_message", msg)
-                        if statustext.text in ("LOGIC_DONE", "LOGIC_FAILED"):
-                            conn.mav.command_ack_send(
-                                command=CustomCmd.LOGIC_DONE,
-                                result=mavlink.MAV_RESULT_ACCEPTED,
-                            )
-                            success = statustext.text == "LOGIC_DONE"
-                            if success:
-                                logging.info(
-                                    f"✅ Vehicle {sysid} completed its mission"
-                                )
-                            else:
-                                logging.warning(
-                                    f"💥 Vehicle {sysid} failed its mission (crashed)"
-                                )
-                            break
-
-                for controller in controllers:
-                    controller.tick(sysid)
+                outcome = self.monitor_step(sysid, msg, controllers, telem_logger)
+                if outcome is not None:
+                    success = outcome
+                    break
         finally:
             telem_logger.close()
             self._remove_vehicle(sysid)
             logging.debug(f"Monitor thread finished for Vehicle {sysid}")
         return success
 
-    def _remove_vehicle(self, sysid: int):
-        """Remove vehicles from the environment."""
-        role = "owner" if self.owns[sysid] else "monitor"
+    def start_watching(self, sysid: int) -> DataLogger:
+        """Log this GCS's role for `sysid`; return its telemetry logger."""
+        role = "👑 Owning" if self.owns[sysid] else "👀 Monitoring"
+        logging.info(f"{role} Vehicle {sysid}")
+        # Per-GCS folder: several GCSs may monitor the same vehicle.
+        return DataLogger(path=DATA_PATH / "gcs_msgs" / self.name, sysid=sysid)
+
+    def monitor_step(
+        self,
+        sysid: int,
+        msg: mavlink.MAVLink_message | None,
+        controllers: Sequence[Controller],
+        telem_logger: DataLogger,
+    ) -> bool | None:
+        """
+        One pass of a vehicle's monitor loop: `msg` (None: none came), then ticks.
+
+        Return the mission outcome once the vehicle reports it (no tick then);
+        None otherwise.
+        """
+        if msg is not None:
+            outcome = self._handle_msg(sysid, msg, controllers, telem_logger)
+            if outcome is not None:
+                return outcome
+        for controller in controllers:
+            controller.tick(sysid)
+        return None
+
+    def _handle_msg(
+        self,
+        sysid: int,
+        msg: mavlink.MAVLink_message,
+        controllers: Sequence[Controller],
+        telem_logger: DataLogger,
+    ) -> bool | None:
+        """
+        Log, record and feed one telemetry message from vehicle `sysid`.
+
+        Return the mission outcome (True: completed) once the vehicle reports
+        LOGIC_DONE / LOGIC_FAILED, acknowledging it; None otherwise.
+        """
+        conn = self.conns[sysid]
+        msg_type = msg.get_type()
+
+        telem_logger.write(
+            {
+                "type": "mavlink_in",
+                "msg_type": msg_type,
+                "data": msg.to_dict(),
+                "time_received": time.time(),
+            }
+        )
+        for controller in controllers:
+            controller.feed(sysid, msg)
+
+        if self.record_positions and msg_type == "GLOBAL_POSITION_INT":
+            pos = cast("mavlink.MAVLink_global_position_int_message", msg)
+            # lat/lon 0,0 == no EKF fix yet (would plot ~3000 km out).
+            if not (pos.lat == 0 and pos.lon == 0):
+                self.paths[sysid].append(
+                    GRA.from_global_int(pos.lat, pos.lon, pos.relative_alt)
+                )
+
+        if msg_type == "STATUSTEXT":
+            statustext = cast("mavlink.MAVLink_statustext_message", msg)
+            if statustext.text in ("LOGIC_DONE", "LOGIC_FAILED"):
+                conn.mav.command_ack_send(
+                    command=CustomCmd.LOGIC_DONE,
+                    result=mavlink.MAV_RESULT_ACCEPTED,
+                )
+                success = statustext.text == "LOGIC_DONE"
+                if success:
+                    logging.info(f"✅ Vehicle {sysid} completed its mission")
+                else:
+                    logging.warning(f"💥 Vehicle {sysid} failed its mission (crashed)")
+                return success
+        return None
+
+    def _run_seeded(self, clock_config: ClockConfig) -> list[bool]:
+        """Monitor every vehicle on the conductor's clock; return their outcomes."""
+        clock = ClockClient(
+            (clock_config["host"], clock_config["port"]),
+            clock_config["pid"],
+            stopping=lambda: self.stopping,
+        )
+        self._clocked = _ClockedGCS(self, clock)
+        return self._clocked.run()
+
+    def _remove_vehicle(self, sysid: int) -> None:
+        """Remove a vehicle: close its link, stop its processes, forget it."""
         self.conns[sysid].close()
-        # Before dropping the runtime: it holds the processes to terminate.
-        self._terminate_veh_processes(sysid)
+        self.terminate_veh_processes(sysid, self.vehruntimes.get(sysid))
+        self.forget_vehicle(sysid)
+
+    def forget_vehicle(self, sysid: int) -> None:
+        """Drop a vehicle (link already closed) from this GCS's bookkeeping."""
+        role = "owner" if self.owns[sysid] else "monitor"
         del self.conns[sysid]
         del self.vehruntimes[sysid]
         del self.owns[sysid]
@@ -304,8 +372,10 @@ class GCS(ManagedProcess):
         self.n_vehicles -= 1
         logging.info(f"Vehicle {sysid} ({role}) removed from GCS {self.name}")
 
-    def _terminate_veh_processes(self, sysid: int) -> None:
-        runtime = self.vehruntimes.get(sysid)
+    def terminate_veh_processes(
+        self, sysid: int, runtime: VehicleRuntime | None
+    ) -> None:
+        """Stop a vehicle's processes (owner only: a monitor has none)."""
         if runtime is None:
             logging.debug(f"No runtime found for Vehicle {sysid}")
             return
@@ -319,6 +389,107 @@ class GCS(ManagedProcess):
         for proc in procs.values():
             proc.poll()  # reap our direct children
         logging.debug(f"Processes of Vehicle {sysid} terminated")
+
+
+class _ClockedGCS:
+    """
+    The GCS's monitor loop as a `Stepped` component (seeded runs).
+
+    One loop replaces the per-vehicle monitor threads: each clock step `drain`
+    reads every vehicle's telemetry, then `act` handles it vehicle by vehicle
+    (sysid order) exactly as a monitor thread would. A vehicle that reports
+    done is taken off the clock right away (the owner evicts its processes)
+    and removed at the next step.
+    """
+
+    def __init__(self, gcs: GCS, clock: ClockClient) -> None:
+        self._gcs = gcs
+        self._clock = clock
+        self._inbox: dict[int, list[mavlink.MAVLink_message]] = {}
+        self._telem_loggers: dict[int, DataLogger] = {}
+        self._retiring: list[int] = []  # done; removed at the next step
+        self._terminations: list[threading.Thread] = []  # joined in `close`
+        self._results: list[bool] = []
+
+    def run(self) -> list[bool]:
+        """Step until every vehicle is done (or the GCS stops); return outcomes."""
+        gcs = self._gcs
+        for sysid in gcs.sysids:
+            self._telem_loggers[sysid] = gcs.start_watching(sysid)
+        run_stepped(
+            self._clock,
+            [self],
+            finished=lambda: not gcs.conns and not self._retiring,
+        )
+        return self._results
+
+    def drain(self) -> None:
+        """Read every vehicle's pending telemetry (no sends)."""
+        for sysid in sorted(self._gcs.conns):
+            if sysid in self._retiring:
+                continue
+            conn = self._gcs.conns[sysid]
+            inbox = self._inbox.setdefault(sysid, [])
+            while (msg := conn.recv_match(blocking=False)) is not None:
+                inbox.append(msg)
+
+    def act(self, now_s: float) -> None:
+        """Remove last step's finished vehicles, then handle the drained telemetry."""
+        for sysid in self._retiring:
+            self._remove(sysid)
+        self._retiring.clear()
+
+        gcs = self._gcs
+        for sysid in sorted(self._inbox):
+            msgs = self._inbox.pop(sysid)
+            controllers = gcs.control.watching(sysid)
+            # Like a monitor thread: one pass per message, or one empty pass
+            # (its `recv_match` timing out) when none came this step.
+            passes: list[mavlink.MAVLink_message | None] = [*msgs] or [None]
+            for msg in passes:
+                outcome = gcs.monitor_step(
+                    sysid, msg, controllers, self._telem_loggers[sysid]
+                )
+                if outcome is not None:
+                    self._retire(sysid, outcome)
+                    break
+
+    def _retire(self, sysid: int, success: bool) -> None:
+        """Stop watching a vehicle that is done; its owner takes it off the clock."""
+        self._results.append(success)
+        self._telem_loggers.pop(sysid).close()
+        if self._gcs.owns[sysid]:
+            # Each finishes this step first (see `ClockClient.evict`).
+            for pid in vehicle_participants(sysid):
+                self._clock.evict(pid)
+        self._retiring.append(sysid)
+
+    def _remove(self, sysid: int) -> None:
+        """
+        Remove a vehicle that left the clock last step.
+
+        Its processes are terminated in the background (joined in `close`), so
+        the run does not wait for them.
+        """
+        gcs = self._gcs
+        gcs.conns[sysid].close()
+        termination = threading.Thread(
+            target=gcs.terminate_veh_processes,
+            args=(sysid, gcs.vehruntimes.get(sysid)),
+            name=f"terminate-{sysid}",
+        )
+        termination.start()
+        self._terminations.append(termination)
+        gcs.forget_vehicle(sysid)
+        logging.debug(f"Monitoring finished for Vehicle {sysid}")
+
+    def close(self) -> None:
+        """Join the terminations, close the loggers left and the clock link."""
+        for termination in self._terminations:
+            termination.join()
+        for telem_logger in self._telem_loggers.values():
+            telem_logger.close()
+        self._clock.close()
 
 
 if __name__ == "__main__":

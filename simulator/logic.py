@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
 
+from simulator.clock import ClockClient, now, run_stepped
+from simulator.clock.participants import vehicle_participants
 from simulator.config import LOGS_PATH, VehPort
 from simulator.configs import parse_config_args
 from simulator.entities.spoof_profile import SpoofProfile
@@ -33,8 +35,9 @@ from simulator.planner import Action, Plan, PlanSpec, State, Step
 from simulator.runtime.vehicle import VehicleRuntime
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
+    from simulator.clock.participants import ClockConfig
     from simulator.configs import LogicConfig
     from simulator.runtime.vehicle.state import VehicleStateP
 
@@ -46,6 +49,9 @@ DATA_STREAM_IDS = [
     DataStream.EXTRA2,
 ]
 heartbeat_event = mavutil.periodic_event(HEARTBEAT_FREQUENCY)
+# Seeded runs: how often (sim s) LOGIC_DONE is repeated until the owning GCS
+# retires the vehicle; the same interval `send_msg_until_ack` waits for an ACK.
+DONE_RESEND_S = 0.05
 
 
 def wait_for_vehicle_link(
@@ -87,8 +93,16 @@ class Logic(ManagedProcess):
         # Lifecycle bookkeeping
         self._mission_over = False
 
+        # Seeded runs only (see `_run_seeded`); None in a free-running run.
+        self._clock: ClockClient | None = None
+        self._heartbeat_event: now.PeriodicEvent = heartbeat_event
+
     def run(self) -> None:
         """Initialize the vehicle runtime and execute its mission loop."""
+        clock_config = self.config.get("clock")
+        if clock_config is not None:
+            self._run_seeded(clock_config)
+            return
         self._initialize()
         self._run_loop()
 
@@ -99,11 +113,12 @@ class Logic(ManagedProcess):
         gra_origin = GRA(d["lat"], d["lon"], d["alt"])
         self.gra_origin = gra_origin
         self._gcs_telem_ports = list(config.get("gcs_telem_ports", []))
-        self._rid_event = mavutil.periodic_event(self._rid_frequency)
+        self._rid_event = now.periodic_event(self._rid_frequency)
 
         self._open_connections()
         self._create_runtime(gra_origin)
-        self._start_services()
+        if self._clock is None:
+            self._start_services()
         self._build_plan(
             gra_origin=gra_origin,
             home_heading=float(config.get("home_heading", 0.0)),
@@ -119,6 +134,8 @@ class Logic(ManagedProcess):
             role="client",
             src_sysid=connection_id(self.sysid),
             src_compid=140,
+            # A clock-gated SITL is silent until the clock starts.
+            wait_hb=self._clock is None,
         )
         logging.debug(f"Vehicle {self.sysid}: Logic connection established")
 
@@ -190,18 +207,9 @@ class Logic(ManagedProcess):
             raise RuntimeError("Logic communication runtime was not fully created")
 
         config = self.config
-        rid_interval = int(1_000_000 / self._rid_frequency)
         ap_conn.wait_heartbeat()
         logging.debug("MAVLink connection established")
-        msg = ask_msg(ap_conn, MsgID.GLOBAL_POSITION_INT, interval=rid_interval)
-        runtime.mavlink.send(msg)
-        stream_msgs = request_sensor_streams(
-            ap_conn,
-            stream_ids=DATA_STREAM_IDS,
-            rate_hz=DATA_STREAM_FREQUENCY,
-        )
-        for msg in stream_msgs.values():
-            runtime.mavlink.send(msg)
+        self._request_streams(ap_conn, runtime)
 
         runtime.start()
         logging.debug(f"Vehicle {self.sysid}: communication runtime started")
@@ -217,6 +225,19 @@ class Logic(ManagedProcess):
             logging.info(
                 f"📡 Vehicle {self.sysid}: reporting Remote ID receptions to its GCSs"
             )
+
+    def _request_streams(self, ap_conn: MAVConnection, runtime: VehicleRuntime) -> None:
+        """Ask SITL for the position (Remote ID rate) and sensor streams."""
+        rid_interval = int(1_000_000 / self._rid_frequency)
+        msg = ask_msg(ap_conn, MsgID.GLOBAL_POSITION_INT, interval=rid_interval)
+        runtime.mavlink.send(msg)
+        stream_msgs = request_sensor_streams(
+            ap_conn,
+            stream_ids=DATA_STREAM_IDS,
+            rate_hz=DATA_STREAM_FREQUENCY,
+        )
+        for msg in stream_msgs.values():
+            runtime.mavlink.send(msg)
 
     def _build_plan(
         self,
@@ -245,7 +266,7 @@ class Logic(ManagedProcess):
             raise RuntimeError("Logic mission runtime was not fully initialized")
 
         while not self.stopping:
-            runtime.tick(heartbeat_event, self._rid_event)
+            runtime.tick(self._heartbeat_event, self._rid_event)
             if plan.state in (State.DONE, State.FAILED):
                 self._mission_over = True
                 # Persist the flight before the owning GCS tears this process down.
@@ -309,6 +330,49 @@ class Logic(ManagedProcess):
 
         logging.warning("No ACK received after max attempts")
 
+    # -- seeded runs: stepped by the clock ----------------------------------
+
+    def _run_seeded(self, clock_config: ClockConfig) -> None:
+        """
+        Run the mission on the conductor's clock (seeded, reproducible runs).
+
+        The same components as `_run_loop`, minus their threads: each clock
+        step `_ClockedLogic` drains SITL, the GCS command link and the Oracle's
+        Remote ID relay, then handles all of it and advances the plan. Every
+        timer follows sim time (`simulator.clock.now`).
+        """
+        clock = ClockClient(
+            (clock_config["host"], clock_config["port"]),
+            clock_config["pid"],
+            stopping=lambda: self.stopping,
+        )
+        self._clock = clock
+        now.install(clock)
+        self._heartbeat_event = now.periodic_event(HEARTBEAT_FREQUENCY)
+        self._initialize()
+        runtime, plan = self._runtime, self.plan
+        if runtime is None or plan is None:
+            raise RuntimeError("Logic mission runtime was not fully initialized")
+        runtime.remote_id.start_sync()
+        runtime.remote_id.wait_sync(lambda: self.stopping)
+        if self.stopping:
+            return
+        ap_conn = runtime.autopilot_conn
+        stepped = _ClockedLogic(
+            sysid=self.sysid,
+            clock=clock,
+            runtime=runtime,
+            plan=plan,
+            owned=bool(self.config.get("owned_by_gcs", False)),
+            events=(self._heartbeat_event, self._rid_event),
+            request_streams=lambda: self._request_streams(ap_conn, runtime),
+            on_mission_over=self._end_mission,
+        )
+        run_stepped(clock, [stepped], finished=lambda: stepped.leaving)
+
+    def _end_mission(self) -> None:
+        self._mission_over = True
+
     @property
     def current_action(self) -> Action[Step] | None:
         """Return the current action being executed."""
@@ -348,8 +412,10 @@ class Logic(ManagedProcess):
         """Flush logs and stop communication resources after the mission exits."""
         runtime = self._runtime
         if runtime is not None:
-            # The Oracle only expects DONE after a mission ended on its own.
-            runtime.close(report_done=self._mission_over)
+            # The Oracle only expects DONE after a mission ended on its own; a
+            # seeded run tells it by leaving the clock instead.
+            runtime.remote_id.stop_sync()
+            runtime.close(report_done=self._mission_over and self._clock is None)
         else:
             if self._ap_conn is not None:
                 self._ap_conn.close()
@@ -357,7 +423,102 @@ class Logic(ManagedProcess):
                 self._gcs_cmd_conn.close()
             for cs_conn in self._cs_conns:
                 cs_conn.close()
+        if self._clock is not None:
+            self._clock.close()
         logging.info(f"Vehicle {self.config['sysid']} logic stopped")
+
+
+class _ClockedLogic:
+    """
+    One Logic process as a `Stepped` component (seeded runs).
+
+    ACT does what one pass of `Logic._run_loop` does, in the same order, once
+    SITL's first heartbeat has arrived (the free-running startup waits for it
+    the same way). At the mission's end LOGIC_DONE goes to every GCS: an owned
+    vehicle repeats it until its owning GCS retires it from the clock; one with
+    no owner retires its own SITL and injector and leaves.
+    """
+
+    def __init__(
+        self,
+        sysid: int,
+        clock: ClockClient,
+        runtime: VehicleRuntime,
+        plan: Plan,
+        owned: bool,
+        events: tuple[now.PeriodicEvent, now.PeriodicEvent],
+        request_streams: Callable[[], None],
+        on_mission_over: Callable[[], None],
+    ) -> None:
+        self._sysid = sysid
+        self._clock = clock
+        self._runtime = runtime
+        self._plan = plan
+        self._owned = owned
+        self._heartbeat_event, self._rid_event = events
+        self._request_streams = request_streams
+        self._on_mission_over = on_mission_over
+        self._last_act_us: int | None = None
+        self._started = False  # stream requests sent, plan running
+        self._done_msg: mavlink.MAVLink_statustext_message | None = None
+        self._done_sent_s = 0.0
+        self.leaving = False
+
+    def drain(self) -> None:
+        """Read SITL, GCS commands and relayed Remote ID; send nothing."""
+        if self._last_act_us is None:
+            self._runtime.remote_id.stop_sync()
+        self._runtime.mavlink.drain()
+        self._runtime.gcs_commands.drain()
+        self._runtime.remote_id.drain(self._last_act_us)
+
+    def act(self, now_s: float) -> None:
+        """Handle the drained input, run one plan pass, end the step's links."""
+        runtime = self._runtime
+        runtime.mavlink.act(now_s)
+        runtime.gcs_commands.act(now_s)
+        runtime.remote_id.act(now_s)
+        if not self._started and runtime.mavlink.state.get("HEARTBEAT") is not None:
+            self._request_streams()
+            self._started = True
+            logging.debug(f"Vehicle {self._sysid}: first heartbeat received")
+        if self._started:
+            if self._done_msg is None:
+                self._mission_step(now_s)
+            elif now_s - self._done_sent_s >= DONE_RESEND_S:
+                self._send_done(now_s)
+        runtime.remote_id.mark(self._clock.now_us, closing=self.leaving)
+        self._last_act_us = self._clock.now_us
+
+    def _mission_step(self, now_s: float) -> None:
+        runtime, plan = self._runtime, self._plan
+        runtime.tick(self._heartbeat_event, self._rid_event)
+        if plan.state not in (State.DONE, State.FAILED):
+            plan.act()
+            return
+        self._on_mission_over()
+        runtime.flush()
+        success = plan.state == State.DONE
+        text = b"LOGIC_DONE" if success else b"LOGIC_FAILED"
+        self._done_msg = mavlink.MAVLink_statustext_message(
+            severity=6 if success else 3, text=text
+        )
+        logging.info(f"GCS ← Logic {self._sysid}: Sending {text.decode()}")
+        self._send_done(now_s)
+        if not self._owned:
+            # No GCS will retire this vehicle: take its other processes off the
+            # clock, then leave it too.
+            for pid in vehicle_participants(self._sysid):
+                if pid != self._clock.pid:
+                    self._clock.evict(pid)
+            self.leaving = True
+
+    def _send_done(self, now_s: float) -> None:
+        if self._done_msg is None:
+            return
+        for cs_conn in self._runtime.gcs_telemetry_conns:
+            cs_conn.mav.send(self._done_msg)
+        self._done_sent_s = now_s
 
 
 def main():

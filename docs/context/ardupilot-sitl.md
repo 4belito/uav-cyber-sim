@@ -293,6 +293,56 @@ AUTOLAND_WP_ALT  14    # ≈ 8° glide slope (tan(8°) × 100 m ≈ 14 m)
 
 ---
 
+## Fork Command-Line Flags (seeded runs)
+
+The ArduPilot submodule carries SITL-only patches. Each one is inactive unless
+its flag is given. `Simulator._require_fork_options` checks the binary's
+`--help` and fails early on a stale build. See
+`timing-and-reproducibility.md` for how they are used.
+
+| Flag | Code | Effect |
+|---|---|---|
+| `--clock-gate HOST:PORT:PID` | `SITL/SIM_ClockGate`, `SIM_Aircraft` | Waits for the conductor's grant in `Aircraft::time_advance` |
+| `--seed N` | `AP_Math` | Seeds SITL's noise generator. `0` keeps the default sequence; `1` does not |
+| `--active-serial N` | `SITL/SIM_ActiveSerials`, `GCS_Common.cpp` | Marks SERIALn's MAVLink channel active from boot (repeatable) |
+| *(under a gate)* | `AP_Logger_File` | Opens the arming log synchronously instead of waiting on the IO thread |
+
+### A MAVLink channel is "active" only after it receives a packet
+
+`packetReceived` sets `mavlink_active` for the channel. `send_to_active_channels`
+skips inactive channels, and it carries the `PARAM_VALUE` announcement that
+every `AP_Param::save` makes (`param_index` = -1, which encodes as 65535) and
+the ADS-B avoidance `COLLISION` message. `STATUSTEXT` also goes to *streaming*
+channels, so it gets through anyway. A receive-only link such as the seeded QGC
+relay would therefore never see parameter changes. `--active-serial 1` fixes
+that without anything being sent to SITL. Verified 2026-12-05: on a plane run
+the relay received `TKOFF_ALT` and `AUTOLAND_DIR_OFF` announcements.
+
+### Copter's default stream rates are 0 except on SERIAL0
+
+Copter's `MAVn_*` defaults are 0 for `POSITION` and `EXTRA1`–`EXTRA3` on every
+channel but the first. A link that never sends `REQUEST_DATA_STREAM` gets
+heartbeats only. `simulator/params/qgc_view.parm` sets `MAV2_*` rates for the
+seeded QGC link on SERIAL1. Channel numbers count the MAVLink serials in order,
+and `MAVn_` counts from 1: SERIAL0, 1, 2, 5, 6 → channels 0–4 → `MAV1_`…`MAV5_`
+(SERIAL3 and SERIAL4 are GPS). SERIAL1 is always the second MAVLink serial, so
+`MAV2_` doesn't move if other serials change. A higher serial's mapping would.
+
+### Other SITL facts found on the way
+
+- **GPS date and time come from the wall clock** unless `--start-time=UNIX_S`
+  is given. They show up in `SYSTEM_TIME` and GPS messages. Seeded runs pass a
+  fixed value (see `SEEDED_START_TIME` in `sim.py`).
+- **SITL's `--param` option is broken in this tree.** Put values in a
+  `--defaults` file instead.
+- **A `tcpclient` serial retries every 1 s and blocks SITL meanwhile.** Have
+  the listener up before SITL starts (the seeded ADS-B injector binds
+  `ADSB_SERIAL5` before joining the clock).
+
+> **Confidence:** Confirmed from ArduPilot source and runs, 2026-12-05
+
+---
+
 ## `eeprom.bin` Parameter Caching
 
 ArduPilot SITL persists parameters to `simulator/ardupilot_logs/veh_N/eeprom.bin` between runs. If you change `.parm` files but SITL still uses old values, delete `eeprom.bin`:

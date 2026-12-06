@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from simulator.clock.participants import ClockConfig
 
 
 class LogicConfig(TypedDict):
@@ -20,6 +23,11 @@ class LogicConfig(TypedDict):
     - `report_rid_rx` — forward the RSSI and Doppler shift of every received
       Remote ID beacon to the GCSs as `RID_RECEPTION` (see
       `SimVehicle.report_rid_rx`).
+    - `clock` — seeded runs only: the conductor and this Logic's participant
+      id. Absent in a free-running run.
+    - `owned_by_gcs` — seeded runs only: whether an owning GCS retires this
+      vehicle's processes from the clock at the end of the mission; if not,
+      the Logic retires them itself.
     """
 
     sysid: int
@@ -33,3 +41,5 @@ class LogicConfig(TypedDict):
     rid_frequency: NotRequired[int]
     spoof: NotRequired[dict[str, Any] | None]
     report_rid_rx: NotRequired[bool]
+    clock: NotRequired[ClockConfig]
+    owned_by_gcs: NotRequired[bool]

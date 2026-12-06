@@ -18,9 +18,9 @@ these checks in sequence.
 from __future__ import annotations
 
 import logging
-import time
 from typing import Literal
 
+from simulator.clock import now
 from simulator.helpers.connections.mavlink.enums import (
     Cmd,
     EkfStatus,
@@ -173,10 +173,12 @@ class GyroStatus(Step):
     """
 
     def exec_fn(self) -> None:
+        """Request SYS_STATUS to read the gyros' health."""
         msg = ask_msg(self.conn, MsgID.SYS_STATUS)
         self.mav_manager.send(msg)
 
     def check_fn(self) -> bool:
+        """Pass once every present gyro is healthy and enabled."""
         msg = self.mav_manager.state.get("SYS_STATUS")
         if not msg:
             return False
@@ -232,7 +234,7 @@ class WaitArmReady(Step):
             0,
         )
         self.mav_manager.send(msg)
-        self._last_check_time = time.monotonic()
+        self._last_check_time = now.monotonic()
 
     def exec_fn(self) -> None:
         """Send the pre-arm check command."""
@@ -250,7 +252,7 @@ class WaitArmReady(Step):
         ack = self.mav_manager.state.get("COMMAND_ACK")
         if ack is None or ack.command != _RUN_PREARM_CMD:
             # No ACK yet — resend if the rate-limit window has elapsed
-            if time.monotonic() - self._last_check_time >= _PREARM_RETRY_INTERVAL:
+            if now.monotonic() - self._last_check_time >= _PREARM_RETRY_INTERVAL:
                 self._send_check()
             return False
 
@@ -264,7 +266,7 @@ class WaitArmReady(Step):
                 status.text,
                 _PREARM_RETRY_INTERVAL,
             )
-            self._last_check_time = time.monotonic()
+            self._last_check_time = now.monotonic()
             return False
 
         return True
@@ -282,9 +284,15 @@ class WaitStartupStable(Step):
         self._stable_since: float | None = None
 
     def exec_fn(self) -> None:
+        """Restart the stability window."""
         self._stable_since = None
 
     def check_fn(self) -> bool:
+        """
+        Pass once GPS, EKF and sensors have stayed ready for `stable_seconds`.
+
+        Any condition dropping restarts the window.
+        """
         # Sim clock, so `stable_seconds` is sim seconds and takeoff isn't
         # delayed proportionally to `speedup`.
         now = self.mav_manager.state.sim_time_s()

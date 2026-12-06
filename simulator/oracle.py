@@ -17,6 +17,9 @@ import numpy as np
 import zmq
 from matplotlib.colors import to_rgb
 
+from simulator.clock import ClockClient, ClockStalled, run_stepped
+from simulator.clock.participants import ORACLE_PID, VehRole, gcs_pids, vehicle_pid
+from simulator.clock.zmq_link import EpochReceiver, EpochSender
 from simulator.config import DATA_PATH, Color, SimPort, VehPort
 from simulator.entities.riddata import RIDReception
 from simulator.helpers.connections import create_zmq_socket, create_zmq_sockets
@@ -33,6 +36,7 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
     from mpl_toolkits.mplot3d import Axes3D
 
+    from simulator.clock import Conductor
     from simulator.entities import SimGCS, SimVehicle
     from simulator.entities.radio import RadioModel
     from simulator.entities.riddata import RIDData, RIDFrame
@@ -183,6 +187,20 @@ class Oracle:
         # Channel log, one per transmitting vehicle (see `record_positions`).
         self._channel_logs: dict[int, DataLogger] = {}
 
+        # Seeded runs only (see `_run_seeded`): the run's clock, the base seed of
+        # the per-beacon channel noise, and the Remote ID links as stepped links.
+        self._conductor: Conductor | None = None
+        self._clock_client: ClockClient | None = None
+        self._noise_seed = 0
+        self._rid_receivers: dict[int, EpochReceiver[RIDFrame]] = {}
+        self._rid_senders: dict[int, EpochSender] = {}
+        self._frames: dict[int, list[RIDFrame]] = {}
+        self._done_sysids: set[int] = set()
+        self._newly_done: list[int] = []
+        self._last_act_us: int | None = None
+        self._timeout_s: float | None = None
+        self._timed_out = False
+
     def add_vehicle(self, vehicle: SimVehicle) -> None:
         """
         Add a vehicle to the scenario, registering every GCS monitoring it.
@@ -241,13 +259,23 @@ class Oracle:
                 "already registered; share one SimGCS across its vehicles."
             )
 
-    def bind(self, gra_origin: GRAPose, *, port_offset: int) -> None:
+    def bind(
+        self,
+        gra_origin: GRAPose,
+        *,
+        port_offset: int,
+        conductor: Conductor | None = None,
+        noise_seed: int = 0,
+    ) -> None:
         """
         Attach this Oracle to a launched simulation.
 
         Opens the ZMQ sockets and creates the worker threads, so it must run
         after the Simulator has assigned every vehicle's port offset.
         `Simulator.launch()` calls this; you rarely need to.
+
+        A seeded run passes its `conductor` (which `run` then drives) and the
+        `noise_seed` the channel noise of each beacon is drawn from.
         """
         if self._bound:
             raise RuntimeError(
@@ -293,6 +321,16 @@ class Oracle:
             self._channel_logs = {
                 sysid: DataLogger(path=DATA_PATH / "oracle", sysid=sysid)
                 for sysid in self.sysids
+            }
+        if conductor is not None:
+            self._conductor = conductor
+            self._noise_seed = noise_seed
+            self._rid_receivers = {
+                sysid: EpochReceiver(sock, f"RID from {sysid}")
+                for sysid, sock in self.rid_in_socks.items()
+            }
+            self._rid_senders = {
+                sysid: EpochSender(sock) for sysid, sock in self.rid_out_socks.items()
             }
         self._bound = True
 
@@ -357,6 +395,8 @@ class Oracle:
         )
         if not self.rid_enabled:
             logging.info("Remote ID relay disabled: vehicles send only")
+        if self._conductor is not None:
+            return self._run_seeded(self._conductor, timeout)
 
         for thread in self.rid_in_threads.values():
             thread.start()
@@ -415,6 +455,155 @@ class Oracle:
             time.sleep(0.1)
         return True
 
+    # -- seeded runs: the Oracle runs the clock and is stepped by it ---------
+
+    def _run_seeded(self, conductor: Conductor, timeout: float | None) -> bool:
+        """
+        Run the conductor and relay Remote ID on its clock (seeded runs).
+
+        The Oracle's threads are replaced by one participant (`drain`/`act`).
+        Completion is read from the clock itself: a vehicle is done once its
+        Logic has left the clock, a GCS once it has. `timeout` is counted as
+        in a free run (see `_wait_for`): sim seconds from the first Remote ID
+        reading, or from the start of the clock if no reading ever comes.
+        """
+        self._timeout_s = timeout
+        self._sim_deadline = None
+        join_s = conductor.settings.join_timeout_s
+        for sender in self._rid_senders.values():
+            sender.start_sync()
+        deadline = time.monotonic() + join_s
+        for sysid in sorted(self._rid_receivers):
+            heard = self._rid_receivers[sysid].wait_sync(
+                lambda: self._shutdown.is_set() or time.monotonic() > deadline
+            )
+            if not heard and not self._shutdown.is_set():
+                raise ClockStalled(f"Logic {sysid} never came up ({join_s} s)")
+
+        errors: list[BaseException] = []
+
+        def conduct() -> None:
+            try:
+                conductor.run()
+            except BaseException as exc:  # re-raised in the caller
+                errors.append(exc)
+
+        clock_thread = threading.Thread(target=conduct, name="conductor")
+        clock_thread.start()
+        client = ClockClient(
+            conductor.address, ORACLE_PID, stopping=self._shutdown.is_set
+        )
+        self._clock_client = client
+        try:
+            run_stepped(client, [self], finished=self._seeded_finished)
+        finally:
+            # Done, timed out or failed: whoever is still on the clock is told
+            # to stop (the processes themselves are ended by the Simulator).
+            conductor.stop()
+            clock_thread.join()
+            client.close()
+        if errors:
+            raise errors[0]
+
+        completed = not self._timed_out and self._seeded_finished()
+        if completed:
+            logging.info("✅ All Vehicle and GCS processes completed")
+        else:
+            pending_veh = [s for s, e in self.stop_sys.items() if not e.is_set()]
+            pending_gcs = [n for n, e in self.stop_gcs.items() if not e.is_set()]
+            logging.warning(
+                f"⏱️ Timed out after {timeout}s of sim time — still running: "
+                f"vehicles {pending_veh or 'none'}, GCSs {pending_gcs or 'none'}"
+            )
+        self.stop()
+        logging.info("🎉 Oracle shutdown complete!")
+        return completed
+
+    def _seeded_finished(self) -> bool:
+        if self._timed_out:
+            return True
+        events = (*self.stop_sys.values(), *self.stop_gcs.values())
+        return all(event.is_set() for event in events)
+
+    def drain(self) -> None:
+        """
+        Seeded runs: read every beacon sent in the last step; note who left.
+
+        Who has left the clock is read here, not in `act`: everyone who left
+        during an earlier phase is recorded before this DRAIN is granted, so
+        the answer is the same in every run. A vehicle's last beacons are
+        still drained in the step its departure is noticed.
+        """
+        if self._last_act_us is None:
+            for sender in self._rid_senders.values():
+                sender.stop_sync()
+        live = [sysid for sysid in self.sysids if sysid not in self._done_sysids]
+        for sysid in sorted(live):
+            received = self._rid_receivers[sysid].drain(self._last_act_us)
+            self._frames.setdefault(sysid, []).extend(received)
+        client = self._clock_client
+        if client is None:
+            return
+        departed = client.departed
+        for sysid in sorted(live):
+            if vehicle_pid(sysid, VehRole.LOGIC) in departed:
+                self._done_sysids.add(sysid)
+                self._newly_done.append(sysid)
+        for name, pid in gcs_pids(self.gcss).items():
+            event = self.stop_gcs[name]
+            if not event.is_set() and pid in departed:
+                event.set()
+                logging.info(f"GCS {name} completed")
+
+    def act(self, now_s: float) -> None:
+        """
+        Seeded runs: store the beacons, relay them, end the step's links.
+
+        Beacons are stored in (sysid, arrival) order, then each vehicle's
+        newest is relayed in sysid order, as the free-running threads relay
+        the newest beacon each pass.
+        """
+        for sysid in sorted(self._frames):
+            for frame in self._frames.pop(sysid):
+                try:
+                    self._apply_frame(sysid, frame)
+                except Exception as e:
+                    logging.error(f"RID error {sysid}: {e}")
+        if self.rid_enabled:
+            for sysid in sorted(self._seen_in_grid - self._done_sysids):
+                rid = self.grid.pop_rid(sysid)
+                if rid is None:
+                    continue
+                try:
+                    self._relay_in_range(sysid, rid)
+                except Exception as e:
+                    logging.error(f"Retransmit error for {sysid}: {e}")
+        for sysid in self._newly_done:
+            self.stop_sys[sysid].set()
+            if sysid in self._seen_in_grid:
+                self.grid.remove_sysid(sysid)
+            logging.info(f"Vehicle {sysid} process exited")
+        self._newly_done.clear()
+
+        client = self._clock_client
+        now_us = client.now_us if client is not None else round(now_s * 1e6)
+        for sysid, sender in sorted(self._rid_senders.items()):
+            if sysid not in self._done_sysids:
+                sender.mark(now_us)
+        self._last_act_us = now_us
+        self._timed_out = self._timed_out or self._seeded_timeout(now_s)
+
+    def _seeded_timeout(self, now_s: float) -> bool:
+        """`_wait_for`'s deadline rule, with the clock in place of the wall."""
+        timeout = self._timeout_s
+        if timeout is None:
+            return False
+        if self._sim_now > 0.0:
+            if self._sim_deadline is None:
+                self._sim_deadline = self._sim_now + timeout
+            return self._sim_now >= self._sim_deadline
+        return now_s >= timeout  # no Remote ID reading yet
+
     def stop(self) -> None:
         """
         Wind down the Oracle's worker threads, finished or not.
@@ -447,7 +636,11 @@ class Oracle:
         # Threads first: destroying the context under a thread still in `recv`
         # is what leaves a kernel with wedged workers.
         self.stop()
+        for sender in self._rid_senders.values():
+            sender.stop_sync()
         self._zmq_ctx.destroy(linger=0)
+        if self._conductor is not None:
+            self._conductor.close()
         for channel_log in self._channel_logs.values():
             channel_log.close()
         type(self)._active.discard(self)
@@ -463,36 +656,40 @@ class Oracle:
         while not self.stop_sys[sysid].is_set():
             try:
                 frame: RIDFrame = self.rid_in_socks[sysid].recv_pyobj()
-                rid = frame.beacon
-                self._true_pos[sysid] = frame.true_enu_pos
-                self._true_vel[sysid] = frame.true_enu_vel
-                if rid.last_update > self._sim_now:
-                    self._sim_now = rid.last_update  # running max; see `_wait_for`
-                # lat/lon 0,0 is "no EKF fix yet", not a position — it would
-                # plot ~3000 km out and blow up the axis scale.
-                has_fix = not (rid.gra_pos.lat == 0.0 and rid.gra_pos.lon == 0.0)
-                if self.record_positions and has_fix:
-                    self.paths.setdefault(sysid, []).append(rid.enu_pos)
-                channel_log = self._channel_logs.get(sysid)
-                if channel_log is not None:
-                    channel_log.write(
-                        {
-                            "type": "rid_tx",
-                            "rid": make_json_safe(rid.to_dict()),
-                            "true_enu_pos": frame.true_enu_pos._asdict(),
-                            "true_enu_vel": frame.true_enu_vel._asdict(),
-                        }
-                    )
-                if sysid in self._seen_in_grid:
-                    self.grid.update(sysid, rid)
-                else:
-                    self.grid.add_rid(sysid, rid)
-                    self._seen_in_grid.add(sysid)
+                self._apply_frame(sysid, frame)
             except zmq.Again:
                 pass
             except Exception as e:
                 logging.error(f"RID error {sysid}: {e}")
             time.sleep(RX_LOOP_SLEEP)
+
+    def _apply_frame(self, sysid: int, frame: RIDFrame) -> None:
+        """Store one beacon from `sysid`: true state, track, channel log, grid."""
+        rid = frame.beacon
+        self._true_pos[sysid] = frame.true_enu_pos
+        self._true_vel[sysid] = frame.true_enu_vel
+        if rid.last_update > self._sim_now:
+            self._sim_now = rid.last_update  # running max; see `_wait_for`
+        # lat/lon 0,0 is "no EKF fix yet", not a position — it would
+        # plot ~3000 km out and blow up the axis scale.
+        has_fix = not (rid.gra_pos.lat == 0.0 and rid.gra_pos.lon == 0.0)
+        if self.record_positions and has_fix:
+            self.paths.setdefault(sysid, []).append(rid.enu_pos)
+        channel_log = self._channel_logs.get(sysid)
+        if channel_log is not None:
+            channel_log.write(
+                {
+                    "type": "rid_tx",
+                    "rid": make_json_safe(rid.to_dict()),
+                    "true_enu_pos": frame.true_enu_pos._asdict(),
+                    "true_enu_vel": frame.true_enu_vel._asdict(),
+                }
+            )
+        if sysid in self._seen_in_grid:
+            self.grid.update(sysid, rid)
+        else:
+            self.grid.add_rid(sysid, rid)
+            self._seen_in_grid.add(sysid)
 
     def _received_copy(
         self, rid: RIDData, tx_sysid: int, rx_sysid: int
@@ -511,10 +708,18 @@ class Oracle:
         rx_pos, rx_vel = self._true_pos.get(rx_sysid), self._true_vel.get(rx_sysid)
         if tx_pos is None or tx_vel is None or rx_pos is None or rx_vel is None:
             return None
+        rng = self._rng
+        if self._conductor is not None:
+            # Seeded: one generator per copy, so the noise a copy gets never
+            # depends on the order the Oracle handles beacons in.
+            beacon_us = round(rid.last_update * 1e6)
+            rng = np.random.default_rng(
+                [self._noise_seed, tx_sysid, rx_sysid, beacon_us]
+            )
         return RIDReception(
             beacon=rid,
-            rssi_dbm=self.radio.rssi_dbm(ENU.distance(tx_pos, rx_pos), self._rng),
-            doppler_hz=self.radio.doppler_hz(tx_pos, tx_vel, rx_pos, rx_vel, self._rng),
+            rssi_dbm=self.radio.rssi_dbm(ENU.distance(tx_pos, rx_pos), rng),
+            doppler_hz=self.radio.doppler_hz(tx_pos, tx_vel, rx_pos, rx_vel, rng),
         )
 
     def retransmit_rid(self, sysid: int):
@@ -522,7 +727,6 @@ class Oracle:
         if not self.rid_enabled:
             logging.debug(f"Remote ID relay disabled: vehicle {sysid} sends only")
             return
-        channel_log = self._channel_logs.get(sysid)
         while not self.stop_sys[sysid].is_set():
             if sysid not in self._seen_in_grid:
                 time.sleep(TX_LOOP_SLEEP)
@@ -614,27 +818,39 @@ class Oracle:
                                 network_reception = RIDReception(beacon=rid)
                                 rid_out_sock.send_pyobj(network_reception)  # type: ignore
                 else:
-                    for o_sysid in self.grid.iter_neighbors_within(
-                        sysid, rid.enu_pos, radius=self.transmission_range
-                    ):
-                        reception = self._received_copy(rid, sysid, o_sysid)
-                        if reception is None:
-                            continue
-                        if self.radio is not None and channel_log is not None:
-                            channel_log.write(
-                                {
-                                    "type": "rid_rx",
-                                    "rx_sysid": o_sysid,
-                                    "t": reception.beacon.last_update,
-                                    "rssi_dbm": reception.rssi_dbm,
-                                    "doppler_hz": reception.doppler_hz,
-                                }
-                            )
-                        with self.rid_locks[o_sysid]:
-                            self.rid_out_socks[o_sysid].send_pyobj(reception)  # type: ignore
+                    self._relay_in_range(sysid, rid)
             except Exception as e:
                 logging.error(f"Retransmit error for {sysid} of type {type(e)}: {e}")
             time.sleep(TX_LOOP_SLEEP)
+
+    def _relay_in_range(self, sysid: int, rid: RIDData) -> None:
+        """Deliver `sysid`'s beacon to every vehicle within range of it."""
+        channel_log = self._channel_logs.get(sysid)
+        neighbors = self.grid.iter_neighbors_within(
+            sysid, rid.enu_pos, radius=self.transmission_range
+        )
+        if self._conductor is not None:
+            neighbors = sorted(neighbors)  # seeded: a fixed delivery order
+        for o_sysid in neighbors:
+            reception = self._received_copy(rid, sysid, o_sysid)
+            if reception is None:
+                continue
+            if self.radio is not None and channel_log is not None:
+                channel_log.write(
+                    {
+                        "type": "rid_rx",
+                        "rx_sysid": o_sysid,
+                        "t": reception.beacon.last_update,
+                        "rssi_dbm": reception.rssi_dbm,
+                        "doppler_hz": reception.doppler_hz,
+                    }
+                )
+            sender = self._rid_senders.get(o_sysid)
+            if sender is not None:
+                sender.send(reception)
+                continue
+            with self.rid_locks[o_sysid]:
+                self.rid_out_socks[o_sysid].send_pyobj(reception)  # type: ignore
 
     def true_position(self, sysid: int) -> ENU | None:
         """
