@@ -21,6 +21,10 @@ endpoints are otherwise unaware of the interposition.
 When several GCSs monitor the same vehicle, each has its own telemetry port and
 the downlink is fanned out to all of them; the uplink needs no fan-out since
 they all send commands to the one ``MITM_CMD`` listener.
+
+In a seeded run (``--clock``) the proxy is stepped by the conductor instead of
+running one thread per link: each step it reads every link, then forwards what
+it read. Like any process on the clock, it adds one clock step to each hop.
 """
 
 from __future__ import annotations
@@ -30,10 +34,11 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Sequence
-from typing import TypeAlias, cast
+from typing import TYPE_CHECKING, TypeAlias, cast
 
 from pymavlink.dialects.v20 import ardupilotmega as mavlink
 
+from simulator.clock import ClockClient, now, run_stepped
 from simulator.config import GCS_TELEM_WINDOW, LOGS_PATH, VehPort
 from simulator.helpers.connections import MAVConnection, create_udp_conn
 from simulator.helpers.coordinates import GRA
@@ -41,6 +46,9 @@ from simulator.helpers.logging.setup_log import setup_logging
 from simulator.helpers.math import connection_id
 from simulator.helpers.shutdown import ManagedProcess, run_process
 from simulator.runtime.mitm.strategies import MITMContext, MITMSpec, MITMStrategy
+
+if TYPE_CHECKING:
+    from simulator.clock.participants import ClockConfig
 
 MAVMsg: TypeAlias = mavlink.MAVLink_message
 Hook: TypeAlias = Callable[[MAVMsg], MAVMsg | None]
@@ -55,17 +63,19 @@ def _describe(msg: MAVMsg) -> str:
     return ""
 
 
-class _Relay(threading.Thread):
+class _Link:
     """
-    Forward MAVLink messages from ``src`` to every ``dsts`` in one direction.
+    One direction of the proxy: MAVLink from ``src`` to every ``dsts``.
 
     An optional ``hook`` may transform or drop each message. Messages are
     forwarded as raw bytes when possible (transparent passthrough); a hook that
-    synthesises a new message has it re-packed with this relay's own encoder so
+    synthesises a new message has it re-packed with this link's own encoder so
     the destination connection's parser is never touched from two threads.
 
     More than one destination is only used on the downlink, where the same
     telemetry stream feeds every GCS monitoring the vehicle.
+
+    Free-running, a `_Relay` thread feeds it; seeded, `_ClockedMITM` does.
     """
 
     def __init__(
@@ -76,44 +86,94 @@ class _Relay(threading.Thread):
         src_sysid: int,
         hook: Hook | None = None,
     ) -> None:
-        super().__init__(daemon=True)
-        self._name = name
-        self._src = src
+        self.name = name
+        self.src = src
         self._dsts = list(dsts)
         self._hook = hook
         self._encoder = mavlink.MAVLink(None, srcSystem=src_sysid, srcComponent=200)
+
+    def forward(self, msg: MAVMsg | None) -> None:
+        """Pass one received message through the hook to every destination."""
+        try:
+            if msg is None or msg.get_type() == "BAD_DATA":
+                return
+            hook = self._hook
+            if hook is not None:
+                hooked = hook(msg)
+                if hooked is None:
+                    logging.info("MITM %s: dropped %s", self.name, msg.get_type())
+                    return
+                msg = hooked
+            buf = msg.get_msgbuf()
+            if not buf:
+                buf = msg.pack(self._encoder)
+            logging.debug(
+                "MITM %s: forwarding %s%s",
+                self.name,
+                msg.get_type(),
+                _describe(msg),
+            )
+            for dst in self._dsts:
+                dst.write(bytes(buf))
+        except Exception as exc:
+            logging.error("MITM relay %s error: %s", self.name, exc)
+
+
+class _Relay(threading.Thread):
+    """Free-running: forward one `_Link` as fast as messages arrive."""
+
+    def __init__(self, link: _Link) -> None:
+        super().__init__(daemon=True)
+        self._link = link
         self._stop_event = threading.Event()
 
     def run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                msg = self._src.recv_match(blocking=True, timeout=0.2)
-                if msg is None or msg.get_type() == "BAD_DATA":
-                    continue
-                hook = self._hook
-                if hook is not None:
-                    hooked = hook(msg)
-                    if hooked is None:
-                        logging.info("MITM %s: dropped %s", self._name, msg.get_type())
-                        continue
-                    msg = hooked
-                buf = msg.get_msgbuf()
-                if not buf:
-                    buf = msg.pack(self._encoder)
-                logging.debug(
-                    "MITM %s: forwarding %s%s",
-                    self._name,
-                    msg.get_type(),
-                    _describe(msg),
-                )
-                for dst in self._dsts:
-                    dst.write(bytes(buf))
+                msg = self._link.src.recv_match(blocking=True, timeout=0.2)
             except Exception as exc:
-                logging.error("MITM relay %s error: %s", self._name, exc)
+                logging.error("MITM relay %s error: %s", self._link.name, exc)
+                continue
+            self._link.forward(msg)
 
     def stop(self) -> None:
         """Signal the relay loop to exit."""
         self._stop_event.set()
+
+
+class _ClockedMITM:
+    """
+    The proxy as a `Stepped` component (seeded runs).
+
+    DRAIN reads every link (and the strategy's own feeds); ACT forwards it all,
+    link by link in a fixed order (downlink, uplink, then the backflows), then
+    lets the strategy act on sim time.
+    """
+
+    def __init__(
+        self, links: Sequence[_Link], strategy: MITMStrategy, clock: ClockClient
+    ) -> None:
+        self._links = list(links)
+        self._strategy = strategy
+        self._clock = clock
+        self._inbox: list[list[MAVMsg]] = [[] for _ in self._links]
+        self._last_act_us: int | None = None
+
+    def drain(self) -> None:
+        """Read every pending message of every link; send nothing."""
+        for link, inbox in zip(self._links, self._inbox, strict=True):
+            while (msg := link.src.recv_match(blocking=False)) is not None:
+                inbox.append(msg)
+        self._strategy.drain(self._last_act_us)
+
+    def act(self, now_s: float) -> None:
+        """Forward what was drained, then run the strategy's step."""
+        for link, inbox in zip(self._links, self._inbox, strict=True):
+            for msg in inbox:
+                link.forward(msg)
+            inbox.clear()
+        self._strategy.on_step(now_s)
+        self._last_act_us = self._clock.now_us
 
 
 class MITMProxy(ManagedProcess):
@@ -127,10 +187,12 @@ class MITMProxy(ManagedProcess):
         gcs_telem_ports: Sequence[int] = (),
         gra_origin: GRA = GRA(0.0, 0.0, 0.0),
         gcs_names: Sequence[str] = (),
+        clock: ClockConfig | None = None,
     ) -> None:
         super().__init__()
         self.sysid = sysid
         self.strategy = strategy
+        self.clock_config = clock
         veh_sysid = connection_id(sysid)
         telem_ports = list(gcs_telem_ports) or [GCS_TELEM_WINDOW + port_offset]
 
@@ -184,19 +246,20 @@ class MITMProxy(ManagedProcess):
                 gra_origin=gra_origin,
                 gcs_names=gcs_names,
                 port_offset=port_offset,
+                seeded=clock is not None,
             )
         )
 
-        self.relays: list[_Relay] = [
+        self.links: list[_Link] = [
             # Primary directions: strategy hooks.
-            _Relay(
+            _Link(
                 "downlink",
                 self.logic_telem,
                 self.gcs_telems,
                 src_sysid=veh_sysid,
                 hook=strategy.on_downlink,
             ),
-            _Relay(
+            _Link(
                 "uplink",
                 self.gcs_cmd,
                 [self.logic_cmd],
@@ -205,7 +268,7 @@ class MITMProxy(ManagedProcess):
             ),
             # Backflow: transparent acks/replies, one per GCS telemetry link.
             *(
-                _Relay(
+                _Link(
                     f"telem-ack-{i}",
                     gcs_telem,
                     [self.logic_telem],
@@ -213,11 +276,17 @@ class MITMProxy(ManagedProcess):
                 )
                 for i, gcs_telem in enumerate(self.gcs_telems)
             ),
-            _Relay("cmd-reply", self.logic_cmd, [self.gcs_cmd], src_sysid=255),
+            _Link("cmd-reply", self.logic_cmd, [self.gcs_cmd], src_sysid=255),
         ]
+        # Free-running only: one thread per link (seeded: none, see `_run_seeded`).
+        self.relays: list[_Relay] = []
 
     def run(self) -> None:
         """Start all relays and block until asked to stop."""
+        if self.clock_config is not None:
+            self._run_seeded(self.clock_config)
+            return
+        self.relays = [_Relay(link) for link in self.links]
         for relay in self.relays:
             relay.start()
         logging.info(
@@ -226,6 +295,32 @@ class MITMProxy(ManagedProcess):
             type(self.strategy).__name__,
         )
         self.wait_stop()  # until SIGTERM/SIGINT/SIGHUP or the owner exits
+
+    def _run_seeded(self, clock_config: ClockConfig) -> None:
+        """
+        Relay on the conductor's clock (seeded, reproducible runs).
+
+        A strategy with a feed of its own (the pursuit's Remote ID sniffer)
+        hears it before joining, so nothing on it is lost once the clock runs.
+        The proxy steps until the run ends or its vehicle's retirement ends it.
+        """
+        if not self.strategy.wait_sync(lambda: self.stopping):
+            return
+        clock = ClockClient(
+            (clock_config["host"], clock_config["port"]),
+            clock_config["pid"],
+            stopping=lambda: self.stopping,
+        )
+        now.install(clock)
+        logging.info(
+            "MITM proxy active for vehicle %s on the clock (strategy=%s)",
+            self.sysid,
+            type(self.strategy).__name__,
+        )
+        try:
+            run_stepped(clock, [_ClockedMITM(self.links, self.strategy, clock)])
+        finally:
+            clock.close()
 
     def close(self) -> None:
         """`ManagedProcess` hook: stop the relays and the strategy."""
@@ -248,7 +343,9 @@ class MITMProxy(ManagedProcess):
         logging.info("MITM proxy for vehicle %s stopped", self.sysid)
 
 
-def parse_arguments() -> tuple[int, int, MITMSpec, list[int], int, GRA, list[str]]:
+def parse_arguments() -> tuple[
+    int, int, MITMSpec, list[int], int, GRA, list[str], ClockConfig | None
+]:
     """Parse MITM proxy CLI arguments."""
     parser = argparse.ArgumentParser(description="Man-in-the-middle MAVLink proxy")
     parser.add_argument("--sysid", type=int, required=True)
@@ -277,6 +374,12 @@ def parse_arguments() -> tuple[int, int, MITMSpec, list[int], int, GRA, list[str
         default="[]",
         help="JSON-encoded list of GCS names, index-aligned with --telem-ports",
     )
+    parser.add_argument(
+        "--clock",
+        type=str,
+        default=None,
+        help="Seeded runs only: the ClockConfig as JSON",
+    )
     parser.add_argument("--verbose", type=int, default=1)
     args = parser.parse_args()
     spec_data = json.loads(args.spec)
@@ -287,6 +390,9 @@ def parse_arguments() -> tuple[int, int, MITMSpec, list[int], int, GRA, list[str
     origin_data = json.loads(args.gra_origin)
     gra_origin = GRA(origin_data["lat"], origin_data["lon"], origin_data["alt"])
     gcs_names = list(json.loads(args.gcs_names))
+    clock: ClockConfig | None = (
+        None if args.clock is None else cast("ClockConfig", json.loads(args.clock))
+    )
     return (
         args.sysid,
         args.port_offset,
@@ -295,12 +401,13 @@ def parse_arguments() -> tuple[int, int, MITMSpec, list[int], int, GRA, list[str
         args.verbose,
         gra_origin,
         gcs_names,
+        clock,
     )
 
 
 def main() -> None:
     """Entry point for a single-vehicle MITM proxy process."""
-    sysid, port_offset, spec, telem_ports, verbose, gra_origin, gcs_names = (
+    sysid, port_offset, spec, telem_ports, verbose, gra_origin, gcs_names, clock = (
         parse_arguments()
     )
     setup_logging(
@@ -315,6 +422,7 @@ def main() -> None:
         telem_ports,
         gra_origin=gra_origin,
         gcs_names=gcs_names,
+        clock=clock,
     )
     run_process(proxy)
 

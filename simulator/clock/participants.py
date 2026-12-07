@@ -6,7 +6,7 @@ before any process starts:
 
 * the Oracle: `ORACLE_PID`;
 * each vehicle `sysid`: `vehicle_pid(sysid, VehRole.X)` for its SITL, Logic,
-  ADS-B injector (`VEHICLE_ROLES`);
+  ADS-B injector (`VEHICLE_ROLES`), and its MITM proxy when it has one;
 * each GCS: `gcs_pid(index)`, by its position in the scenario.
 
 Seeds derive from the run's master seed with `derive_seed`, so every random
@@ -38,13 +38,14 @@ class VehRole(IntEnum):
     MITM = 4
 
 
-# The processes every vehicle runs on the clock, and their clock role. (A MITM
-# proxy is not clocked yet: seeded runs reject it.)
+# The processes every vehicle runs on the clock, and their clock role.
 VEHICLE_ROLES: dict[VehRole, Role] = {
     VehRole.SITL: Role.SIMULATOR,
     VehRole.LOGIC: Role.SOFTWARE,
     VehRole.ADSB: Role.SOFTWARE,
 }
+# Clock role of a vehicle's MITM proxy, on the clock only if the vehicle has one.
+MITM_ROLE = Role.SOFTWARE
 
 
 class ClockConfig(TypedDict):
@@ -61,11 +62,18 @@ def vehicle_pid(sysid: int, role: VehRole) -> int:
     return 1000 * sysid + int(role)
 
 
-def vehicle_participants(sysid: int) -> dict[int, Role]:
-    """Return every clocked process of vehicle `sysid`: participant id -> role."""
-    return {
+def vehicle_participants(sysid: int, mitm: bool = False) -> dict[int, Role]:
+    """
+    Return every clocked process of vehicle `sysid`: participant id -> role.
+
+    `mitm`: the vehicle has a MITM proxy, which is then on the clock too.
+    """
+    participants = {
         vehicle_pid(sysid, veh_role): role for veh_role, role in VEHICLE_ROLES.items()
     }
+    if mitm:
+        participants[vehicle_pid(sysid, VehRole.MITM)] = MITM_ROLE
+    return participants
 
 
 def gcs_pid(index: int) -> int:

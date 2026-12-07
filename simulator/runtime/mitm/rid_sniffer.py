@@ -11,6 +11,11 @@ The sniffer caches the beacon from the latest
 :class:`~simulator.entities.riddata.RIDReception` per ``sysid`` so a pursuit
 strategy can look up a moving target's claimed position on demand, mirroring
 :meth:`~simulator.runtime.vehicle.rid_manager.RIDManager.get_latest`.
+
+In a seeded run it has no thread: :meth:`clocked` turns the socket into an
+epoch-flushed link, synced before the clock (:meth:`wait_sync`) and read once
+per clock step (:meth:`drain`). The Oracle's PUB delivers its step marks to
+every subscriber, so the sniffer reads exactly what the victim's Logic reads.
 """
 
 from __future__ import annotations
@@ -22,10 +27,13 @@ from typing import TYPE_CHECKING
 
 import zmq
 
+from simulator.clock.zmq_link import EpochReceiver
 from simulator.config import VehPort
 from simulator.helpers.connections import create_zmq_socket
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from simulator.entities.riddata import RIDData, RIDReception
 
 
@@ -39,6 +47,8 @@ class RIDSniffer:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
+        # Seeded runs only (built by `clocked`): the same socket, epoch-flushed.
+        self._receiver: EpochReceiver[RIDReception] | None = None
 
     def start(self) -> None:
         """Begin receiving RID broadcasts in the background."""
@@ -54,9 +64,32 @@ class RIDSniffer:
             except Exception as exc:  # pragma: no cover - defensive
                 logging.error("MITM RID sniffer error: %s", exc)
                 continue
-            beacon = reception.beacon
-            with self._lock:
-                self._latest[beacon.sysid] = beacon
+            self._keep(reception)
+
+    def _keep(self, reception: RIDReception) -> None:
+        beacon = reception.beacon
+        with self._lock:
+            self._latest[beacon.sysid] = beacon
+
+    # -- seeded runs: stepped by the clock ----------------------------------
+
+    def clocked(self) -> None:
+        """Read the feed on the clock from now on, instead of from `start`'s thread."""
+        self._receiver = EpochReceiver(self._sock, "MITM RID sniffer")
+
+    def wait_sync(self, stopping: Callable[[], bool]) -> bool:
+        """Block (before the clock) until the Oracle's feed is heard."""
+        return self._clocked_receiver().wait_sync(stopping)
+
+    def drain(self, prev_act_us: int | None) -> None:
+        """Keep every reception the Oracle sent up to its ACT at `prev_act_us`."""
+        for reception in self._clocked_receiver().drain(prev_act_us):
+            self._keep(reception)
+
+    def _clocked_receiver(self) -> EpochReceiver[RIDReception]:
+        if self._receiver is None:
+            raise RuntimeError("RIDSniffer.clocked() was not called")
+        return self._receiver
 
     def latest(self, sysid: int) -> RIDData | None:
         """Return the most recently overheard RID for ``sysid`` (or ``None``)."""

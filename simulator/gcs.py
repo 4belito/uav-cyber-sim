@@ -416,6 +416,8 @@ class _ClockedGCS:
         self._retiring: list[int] = []  # done; removed at the next step
         self._terminations: list[threading.Thread] = []  # joined in `close`
         self._results: list[bool] = []
+        # Which vehicles have a MITM proxy, also on the clock (retired with them).
+        self._mitm = {veh["sysid"]: veh["mitm"] for veh in gcs.vehicles}
 
     def run(self) -> list[bool]:
         """Step until every vehicle is done (or the GCS stops); return outcomes."""
@@ -466,7 +468,7 @@ class _ClockedGCS:
         self._telem_loggers.pop(sysid).close()
         if self._gcs.owns[sysid]:
             # Each finishes this step first (see `ClockClient.evict`).
-            for pid in vehicle_participants(sysid):
+            for pid in vehicle_participants(sysid, mitm=self._mitm[sysid]):
                 self._clock.evict(pid)
         self._retiring.append(sysid)
 

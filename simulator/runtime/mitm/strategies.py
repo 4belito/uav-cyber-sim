@@ -84,6 +84,10 @@ class MITMContext:
     `port_offset` is the victim vehicle's per-UAV port offset, letting a
     strategy locate the victim's ZMQ feeds (e.g. its `ORC_RID` Remote ID
     stream, which `HijackPursuitStrategy` eavesdrops via `RIDSniffer`).
+
+    `seeded` is True in a seeded run: the proxy is then stepped by the clock
+    (`simulator.mitm._ClockedMITM`), so a strategy starts no thread and sends
+    only from a hook, and keeps any timing on sim time (`on_step`'s `now_s`).
     """
 
     def __init__(
@@ -94,11 +98,13 @@ class MITMContext:
         gra_origin: GRA,
         gcs_names: Sequence[str] = (),
         port_offset: int = 0,
+        seeded: bool = False,
     ) -> None:
         self.sysid = sysid
         self.gra_origin = gra_origin
         self.gcs_names = list(gcs_names)
         self.port_offset = port_offset
+        self.seeded = seeded
         self._to_logic = to_logic
         self._to_gcs = to_gcs
         # srcSystem 255 -> injected commands look GCS-origin; srcSystem <sysid>
@@ -157,6 +163,19 @@ class MITMStrategy:
     def on_uplink(self, msg: MAVMsg) -> MAVMsg | None:
         """Handle a command message travelling GCS -> Logic."""
         return msg
+
+    # Seeded runs only: the proxy calls these instead of the strategy running
+    # its own threads. Defaults do nothing (most strategies only hook messages).
+
+    def wait_sync(self, stopping: Callable[[], bool]) -> bool:
+        """Before the clock: wait for the strategy's own feeds; False if stopped."""
+        return True
+
+    def drain(self, prev_act_us: int | None) -> None:
+        """Read the strategy's own inputs sent up to the step at `prev_act_us`."""
+
+    def on_step(self, now_s: float) -> None:
+        """End of each ACT, after relaying: act on sim time `now_s`."""
 
     def close(self) -> None:
         """Release any resources the strategy started (default: nothing)."""
@@ -414,13 +433,23 @@ class InterventionStrategy(MITMStrategy):
         )
 
     def bind(self, ctx: MITMContext) -> None:
-        """Build the `InterventionRunner` against the Logic-facing command link."""
+        """
+        Build the `InterventionRunner` against the Logic-facing command link.
+
+        Seeded: built at the first downlink message instead. The runner sends a
+        stream request as it is built, and before the clock starts Logic may not
+        be listening yet; inside a step it is, so the request always arrives.
+        """
         super().bind(ctx)
+        if not ctx.seeded:
+            self._runner = self._make_runner(ctx)
+
+    def _make_runner(self, ctx: MITMContext) -> InterventionRunner:
         from simulator.config import DATA_PATH
         from simulator.helpers.logging.data_logger import DataLogger
         from simulator.runtime.gcs_intervention import InterventionRunner
 
-        self._runner = InterventionRunner(
+        return InterventionRunner(
             sysid=ctx.sysid,
             intervention=self._intervention,
             cmd_conn=ctx.command_conn,
@@ -431,6 +460,8 @@ class InterventionStrategy(MITMStrategy):
 
     def on_downlink(self, msg: MAVMsg) -> MAVMsg | None:
         """Feed telemetry to the intervention runner and advance it one tick."""
+        if self._runner is None and self.ctx is not None and self.ctx.seeded:
+            self._runner = self._make_runner(self.ctx)
         runner = self._runner
         if not self.stealth:
             if runner is not None:
@@ -495,6 +526,9 @@ class HijackPursuitStrategy(MITMStrategy):
         self._stop = threading.Event()
         self._sniffer: RIDSniffer | None = None
         self._pursue_thread: threading.Thread | None = None
+        # Seeded runs only: pursuit runs from `on_step` on sim time.
+        self._pursuing = False
+        self._last_update_s: float | None = None
         # Builder used only to construct message objects (packed by the context).
         self._builder = mavlink.MAVLink(None, srcSystem=255, srcComponent=200)
         self._spec = MITMSpec(
@@ -508,12 +542,40 @@ class HijackPursuitStrategy(MITMStrategy):
         )
 
     def bind(self, ctx: MITMContext) -> None:
-        """Attach a RID sniffer to the victim's feed and start overhearing."""
+        """
+        Attach a RID sniffer to the victim's feed and start overhearing.
+
+        Seeded: the sniffer is read once per clock step (`drain`) instead.
+        """
         super().bind(ctx)
         from simulator.runtime.mitm.rid_sniffer import RIDSniffer as _RIDSniffer
 
         self._sniffer = _RIDSniffer(ctx.port_offset)
-        self._sniffer.start()
+        if ctx.seeded:
+            self._sniffer.clocked()
+        else:
+            self._sniffer.start()
+
+    def wait_sync(self, stopping: Callable[[], bool]) -> bool:
+        """Seeded: wait until the Oracle's Remote ID feed reaches the sniffer."""
+        if self._sniffer is None:
+            return True
+        return self._sniffer.wait_sync(stopping)
+
+    def drain(self, prev_act_us: int | None) -> None:
+        """Seeded: take the Remote ID the Oracle sent in its last ACT."""
+        if self._sniffer is not None:
+            self._sniffer.drain(prev_act_us)
+
+    def on_step(self, now_s: float) -> None:
+        """Seeded: once pursuing, steer toward the target every `update_interval`."""
+        if not self._pursuing:
+            return
+        last = self._last_update_s
+        if last is not None and now_s - last < self.update_interval:
+            return
+        self._last_update_s = now_s
+        self._pursue_once()
 
     def on_downlink(self, msg: MAVMsg) -> MAVMsg | None:
         """Begin pursuit once the trigger seq is reached; keep telemetry flowing."""
@@ -546,21 +608,27 @@ class HijackPursuitStrategy(MITMStrategy):
             self._GUIDED_CUSTOM_MODE,
         )
         self.ctx.inject_to_logic(set_mode)
+        if self.ctx.seeded:
+            self._pursuing = True  # `on_step` sends the first setpoint this ACT
+            return
         self._pursue_thread = threading.Thread(target=self._pursue_loop, daemon=True)
         self._pursue_thread.start()
 
     def _pursue_loop(self) -> None:
         while not self._stop.is_set():
-            if self._sniffer is not None:
-                rid = self._sniffer.latest(self.target_sysid)
-                if rid is not None:
-                    self._inject_target(rid)
-                else:
-                    logging.debug(
-                        "MITM hijack-pursuit: no RID yet for sysid %s",
-                        self.target_sysid,
-                    )
+            self._pursue_once()
             self._stop.wait(self.update_interval)
+
+    def _pursue_once(self) -> None:
+        if self._sniffer is not None:
+            rid = self._sniffer.latest(self.target_sysid)
+            if rid is not None:
+                self._inject_target(rid)
+            else:
+                logging.debug(
+                    "MITM hijack-pursuit: no RID yet for sysid %s",
+                    self.target_sysid,
+                )
 
     def _inject_target(self, rid: RIDData) -> None:
         if self.ctx is None:

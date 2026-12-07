@@ -261,9 +261,6 @@ class Simulator(Generic[VehT]):
         unsupported: list[str] = []
         if self.oracle.network_sim:
             unsupported.append("Oracle(network_sim=True)")
-        for sysid, veh in sorted(self.oracle.vehicles.items()):
-            if veh.mitm is not None:
-                unsupported.append(f"vehicle {sysid}'s MITM proxy")
         if unsupported:
             raise NotImplementedError(
                 "A seeded (reproducible) run does not support yet: "
@@ -274,8 +271,8 @@ class Simulator(Generic[VehT]):
     def _open_conductor(self) -> Conductor:
         """Bind the run's clock; `Oracle.run` drives it."""
         expected: dict[int, Role] = {ORACLE_PID: Role.SOFTWARE}
-        for sysid in self.oracle.vehicles:
-            expected.update(vehicle_participants(sysid))
+        for sysid, veh in self.oracle.vehicles.items():
+            expected.update(vehicle_participants(sysid, mitm=veh.mitm is not None))
         for pid in gcs_pids(self.oracle.gcss).values():
             expected[pid] = Role.SOFTWARE
         settings = ClockSettings(
@@ -680,6 +677,7 @@ class Simulator(Generic[VehT]):
             ),
         ]
         adsb_clock_arg = ""
+        mitm_clock_arg = ""
         if self.conductor is not None and self.seed is not None:
             # Seeded: SITL joins the clock, with its own sensor-noise seed.
             gate = self._clock_config(vehicle_pid(sysid, VehRole.SITL))
@@ -690,6 +688,9 @@ class Simulator(Generic[VehT]):
             ]
             adsb_clock = self._clock_config(vehicle_pid(sysid, VehRole.ADSB))
             adsb_clock_arg = f" --clock '{json.dumps(adsb_clock)}'"
+            if veh.mitm is not None:
+                mitm_clock = self._clock_config(vehicle_pid(sysid, VehRole.MITM))
+                mitm_clock_arg = f" --clock '{json.dumps(mitm_clock)}'"
 
         if self.start_time is not None:
             # SITL takes UNIX seconds.
@@ -713,6 +714,7 @@ class Simulator(Generic[VehT]):
                 f"{telem_ports_arg}"
                 f" --gra-origin '{json.dumps(self.gra_origin.unpose()._asdict())}'"
                 f"{gcs_names_arg}"
+                f"{mitm_clock_arg}"
                 f" --verbose {self.verbose}"
             )
             if mitm_strategy is not None

@@ -364,6 +364,7 @@ class Logic(ManagedProcess):
             runtime=runtime,
             plan=plan,
             owned=bool(self.config.get("owned_by_gcs", False)),
+            mitm=bool(self.config.get("mitm", False)),
             events=(self._heartbeat_event, self._rid_event),
             request_streams=lambda: self._request_streams(ap_conn, runtime),
             on_mission_over=self._end_mission,
@@ -446,6 +447,7 @@ class _ClockedLogic:
         runtime: VehicleRuntime,
         plan: Plan,
         owned: bool,
+        mitm: bool,
         events: tuple[now.PeriodicEvent, now.PeriodicEvent],
         request_streams: Callable[[], None],
         on_mission_over: Callable[[], None],
@@ -455,6 +457,7 @@ class _ClockedLogic:
         self._runtime = runtime
         self._plan = plan
         self._owned = owned
+        self._mitm = mitm
         self._heartbeat_event, self._rid_event = events
         self._request_streams = request_streams
         self._on_mission_over = on_mission_over
@@ -508,7 +511,7 @@ class _ClockedLogic:
         if not self._owned:
             # No GCS will retire this vehicle: take its other processes off the
             # clock, then leave it too.
-            for pid in vehicle_participants(self._sysid):
+            for pid in vehicle_participants(self._sysid, mitm=self._mitm):
                 if pid != self._clock.pid:
                     self._clock.evict(pid)
             self.leaving = True
