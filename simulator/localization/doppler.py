@@ -338,3 +338,9 @@ class DopplerUKF:
         """Return the transmitter's latest estimated (position, velocity), if any."""
         with self._lock:
             return self._latest.get(tx_sysid)
+
+    def latest_covariance(self, tx_sysid: int) -> NDArray[np.float64] | None:
+        """Return a copy of the transmitter's current `[p, v]` covariance, if any."""
+        with self._lock:
+            track = self._tracks.get(tx_sysid)
+            return None if track is None else track.cov.copy()

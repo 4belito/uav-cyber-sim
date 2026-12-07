@@ -65,7 +65,12 @@ class PlaySpoofer(FollowPlan):
         settings: GameSettings,
         duration_s: float,
     ) -> None:
-        super().__init__(PathHolder(), duration_s)
+        super().__init__(
+            PathHolder(),
+            duration_s,
+            floor_m=settings.altitude_floor_m,
+            max_descent_mps=settings.max_descent_mps,
+        )
         self.observer_sysids = observer_sysids
         self.case = case
         self.settings = settings
@@ -132,7 +137,7 @@ class PlaySpoofer(FollowPlan):
             observers.append((rid.enu_pos, rid.enu_vel))
         if own is None:
             return None
-        return joint_state(observers, own), [clock]
+        return joint_state(observers, own), [clock], None
 
 
 @Plan.register("GamePlan")

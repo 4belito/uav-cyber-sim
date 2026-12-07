@@ -48,6 +48,10 @@ class GameParameters:
     - `altitude_min` — the ground: no vehicle goes below this `z` (game units;
       `-inf`, the original's unbounded space, disables it). `GameSettings`
       sets it from `altitude_floor_m`.
+    - `descent_speed_max` — fastest descent (game units; `inf`, the original,
+      disables it). The speed limits bound the *total* speed, so without it a
+      plan can dive at ~10 m/s while moving 15 m/s sideways, which flips a real
+      copter. `GameSettings` sets it from `max_descent_mps`.
     """
 
     dt: float = 0.5
@@ -63,6 +67,7 @@ class GameParameters:
     information_scale: float = 1.0
     state_fd_step: float = 1.0e-4
     altitude_min: float = float("-inf")
+    descent_speed_max: float = float("inf")
 
     @property
     def wavelength_m(self) -> float:
@@ -110,6 +115,9 @@ def step(
         speed_max = p.spoofer_speed_max if i == n_vehicles - 1 else p.observer_speed_max
         xn[b : b + 3] = pos + vel * dt + 0.5 * acc * dt * dt
         xn[b + 3 : b + 6] = clip_norm(vel + acc * dt, speed_max)
+        if np.isfinite(p.descent_speed_max):
+            xn[b + 2] = max(float(xn[b + 2]), float(pos[2]) - p.descent_speed_max * dt)
+            xn[b + 5] = max(float(xn[b + 5]), -p.descent_speed_max)
         if xn[b + 2] < p.altitude_min:
             xn[b + 2] = p.altitude_min
             xn[b + 5] = max(float(xn[b + 5]), 0.0)
@@ -191,18 +199,30 @@ def _doppler_jacobian(z: FloatArray, p: GameParameters) -> FloatArray:
     return -np.concatenate([(q - e * eq) / rho, e], axis=-1) / p.wavelength_m
 
 
-def _information_matrix(h: FloatArray, p: GameParameters) -> FloatArray:
-    """`J + εI` from the Jacobian rows `h (..., N, 6)`: `(..., 6, 6)`."""
-    inv_var = 1.0 / max(p.doppler_noise_std_hz**2, 1e-12)
-    j = inv_var * np.einsum("...ni,...nj->...ij", h, h)
-    return j + p.fim_regularization * np.eye(6)
+def _information_gram(h: FloatArray, p: GameParameters) -> FloatArray:
+    """
+    `G = I + (w/ε) H Hᵀ` from the Jacobian rows `h (..., N, 6)`: `(..., N, N)`.
+
+    `J + εI = εI + w HᵀH` (6×6) has rank-`N` information: with 3 observers its
+    condition number is ~1e8, and solves through it leave ~1e-10 relative noise
+    in the gradient, which the finite-difference Hessian amplifies to ~1e-5.
+    The same quantities via the `N × N` Gram matrix are exact and well
+    conditioned (matrix determinant lemma, Woodbury):
+
+        logdet(εI + w HᵀH) = 6 log ε + logdet G,  (εI + w HᵀH)⁻¹ Hᵀ = Hᵀ G⁻¹ / ε
+    """
+    w = 1.0 / max(p.doppler_noise_std_hz**2, 1e-12)
+    gram = np.einsum("...ik,...jk->...ij", h, h)
+    out: FloatArray = np.eye(h.shape[-2]) + (w / p.fim_regularization) * gram
+    return out
 
 
 def information_costs(xs: FloatArray, p: GameParameters) -> FloatArray:
     """`-scale · logdet(J + εI)` for a batch of joint states `xs (..., nx)`."""
-    m = _information_matrix(_doppler_jacobian(_relative_states(xs), p), p)
-    sign, value = np.linalg.slogdet(m)
-    out: FloatArray = -p.information_scale * np.where(sign > 0, value, -1e6)
+    g = _information_gram(_doppler_jacobian(_relative_states(xs), p), p)
+    sign, value = np.linalg.slogdet(g)
+    logdet = 6.0 * np.log(p.fim_regularization) + value
+    out: FloatArray = -p.information_scale * np.where(sign > 0, logdet, -1e6)
     return out
 
 
@@ -210,15 +230,15 @@ def _information_gradient_z(z: FloatArray, p: GameParameters) -> FloatArray:
     """
     Analytic gradient of the information cost w.r.t. relative states `z (..., N, 6)`.
 
-    With `M = εI + w Σ h_i h_iᵀ`: `∂(-logdet M)/∂z_i = -2w (∂h_i/∂z_i)ᵀ M⁻¹ h_i`.
+    With `M = εI + w Σ h_i h_iᵀ`: `∂(-logdet M)/∂z_i = -2w (∂h_i/∂z_i)ᵀ M⁻¹ h_i`,
+    where the rows `M⁻¹ h_i` are `G⁻¹ H / ε` (see `_information_gram`).
     """
     r, q = z[..., :3], z[..., 3:]
     rho = np.maximum(np.linalg.norm(r, axis=-1, keepdims=True), 1e-8)
     e = r / rho
     eq = np.sum(e * q, axis=-1, keepdims=True)
     h = _doppler_jacobian(z, p)
-    m = _information_matrix(h, p)
-    m_inv_h = np.linalg.solve(m[..., None, :, :], h[..., None])[..., 0]
+    m_inv_h = np.linalg.solve(_information_gram(h, p), h) / p.fim_regularization
     # ∂h_i/∂z_i: (..., N, 6 rows of h, 6 cols of z)
     eye3 = np.eye(3)
     rho2 = rho[..., None]

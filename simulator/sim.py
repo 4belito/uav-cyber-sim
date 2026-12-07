@@ -233,11 +233,7 @@ class Simulator(Generic[VehT]):
         # Wired up here: the Oracle's dependencies exist only now.
         noise_seed = 0
         if self.seed is not None:
-            noise_seed = (
-                derive_seed(self.seed, _NOISE_SEED_KEY)
-                if self.oracle.seed is None
-                else self.oracle.seed
-            )
+            noise_seed = derive_seed(self.seed, _NOISE_SEED_KEY)
         self.oracle.bind(
             self.gra_origin,
             port_offset=self.orc_port_offset,

@@ -26,6 +26,10 @@ import numpy as np
 
 from simulator.helpers.coordinates import ENU
 from simulator.localization.game import ilq
+from simulator.localization.game.information import (
+    AccumulatedObjective,
+    observer_plan,
+)
 from simulator.localization.game.model import (
     FloatArray,
     GameParameters,
@@ -86,10 +90,20 @@ class GameSettings:
     - `max_iterations`, `step_size`, `tolerance` — iLQ solver settings
       (`step_size` is the line search's first try).
     - `seed` — base seed of the random policies.
+    - `observer_objective` — `None`: the observers' optimal policy is the iLQ
+      best response on instantaneous information (rid_localization's).
+      `AccumulatedObjective`: minimize the spoofer's position uncertainty after
+      the horizon, from the GCS's UKF covariance plus the planned Doppler
+      measurements (`information.py`; `OPTIMAL_OBSERVERS` only). Its ranges are
+      in game units, like `params`.
     - `altitude_floor_m` — lowest altitude any vehicle may be planned at (world
       metres above the ENU origin, i.e. the ground; `None`: unbounded, as in
       `rid_localization`). Without it the game sends copters hundreds of metres
-      underground, which a real copter cannot follow.
+      underground, which a real copter cannot follow. It is also a hard limit
+      on what is flown: `FollowPlan` never commands a setpoint below it.
+    - `max_descent_mps` — fastest descent a vehicle may be planned or commanded
+      (world m/s; `None`: unbounded, as in `rid_localization`). A copter
+      descending fast while moving fast sideways can lose control and fall.
     - `scale` — the world is this many times the game's size (`SCALE` in the
       notebooks). Planning always happens in the game's own units: states are
       divided by `scale` before solving and planned paths multiplied back, so a
@@ -106,6 +120,8 @@ class GameSettings:
     seed: int = 42
     scale: float = 1.0
     altitude_floor_m: float | None = 10.0
+    max_descent_mps: float | None = 3.0
+    observer_objective: AccumulatedObjective | None = None
 
     def scaled(self, factor: float) -> GameSettings:
         """Return the same game played `factor` times smaller in space (same time)."""
@@ -118,8 +134,15 @@ class GameSettings:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> GameSettings:
         """Rebuild from `to_dict` output."""
-        rest = {k: v for k, v in d.items() if k != "params"}
-        return cls(params=GameParameters(**d["params"]), **rest)
+        rest = {k: v for k, v in d.items() if k not in ("params", "observer_objective")}
+        objective = d.get("observer_objective")
+        return cls(
+            params=GameParameters(**d["params"]),
+            observer_objective=(
+                None if objective is None else AccumulatedObjective(**objective)
+            ),
+            **rest,
+        )
 
 
 @dataclass(frozen=True)
@@ -158,6 +181,11 @@ class Planner:
     def __init__(
         self, side: Side, case: Case, n_observers: int, settings: GameSettings
     ) -> None:
+        if settings.observer_objective is not None and case != Case.OPTIMAL_OBSERVERS:
+            raise ValueError(
+                "GameSettings.observer_objective applies to Case.OPTIMAL_OBSERVERS "
+                f"only, not {case}"
+            )
         self.side = side
         self.case = case
         self.n_obs = n_observers
@@ -165,6 +193,9 @@ class Planner:
         if settings.altitude_floor_m is not None:  # world metres -> game units
             floor = settings.altitude_floor_m / settings.scale
             params = replace(params, altitude_min=floor)
+        if settings.max_descent_mps is not None:  # world m/s -> game units
+            descent = settings.max_descent_mps / settings.scale
+            params = replace(params, descent_speed_max=descent)
         self.s = replace(settings, params=params)
         self.policy: Policy = (
             case.observer_policy if side == "observers" else case.spoofer_policy
@@ -175,8 +206,15 @@ class Planner:
         self._warm_s: FloatArray = np.zeros((k, 3))
         self.last_solution: Solution | None = None  # of the latest optimal plan
 
-    def plan(self, x0: FloatArray, t0: float) -> list[PlannedPath]:
-        """Plan from joint state `x0` (sim time `t0`); return own vehicles' paths."""
+    def plan(
+        self, x0: FloatArray, t0: float, prior_cov: FloatArray | None = None
+    ) -> list[PlannedPath]:
+        """
+        Plan from joint state `x0` (sim time `t0`); return own vehicles' paths.
+
+        `prior_cov` — the planning side's covariance of the spoofer's `[p, v]`
+        (world units); needed by `GameSettings.observer_objective`.
+        """
         s, p, k = self.s, self.s.params, self.s.horizon_steps
         x0 = x0 / s.scale  # plan in the game's own units
         # Always draw, so random sequences match across cases.
@@ -193,6 +231,21 @@ class Planner:
                 states = rollout(x0, held, zeros_s, p)
             else:
                 states = rollout(x0, zeros_o, held[:, 0, :], p)
+        elif self.side == "observers" and s.observer_objective is not None:
+            if prior_cov is None:
+                raise ValueError("observer_objective needs the UKF's covariance")
+            states, u_o, iterations, converged, value = observer_plan(
+                x0,
+                self._warm_o,
+                p,
+                s.observer_objective,
+                prior_cov / s.scale**2,
+                s.scale,
+            )
+            self.last_solution = ilq.Solution(
+                states, u_o, zeros_s, iterations, converged, value
+            )
+            self._warm_o = _shift(u_o, round(s.replan_s / p.dt))
         else:
             sol = self._solve(x0, zeros_o, zeros_s)
             self.last_solution = sol

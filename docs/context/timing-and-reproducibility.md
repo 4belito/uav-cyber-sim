@@ -75,6 +75,14 @@ never changes a result.
   `clock` section with `seed`, `step_s`, `start_time` (ISO 8601) and the ArduPilot
   revision.
 
+**The Doppler game is clocked too.** In seeded runs, the spoofer's
+`PlaySpoofer` and the GCS's `ObserverGameController` call `GamePlayer.step()`
+from their Logic/GCS clocked loops instead of starting the live replanning
+thread. Each plan is requested from a fixed simulation-time snapshot, and the
+clocked process waits for the worker's result before completing that step.
+This makes game replanning repeatable within one physics backend; it does not
+make Gazebo and ArduPilot SITL trajectories identical.
+
 ## Not supported yet (rejected by `_check_seeded_scenario`)
 
 These raise `NotImplementedError` rather than produce data that only looks
@@ -82,7 +90,6 @@ reproducible:
 
 - MITM proxies, whose forwarder, sniffer and pursuit threads aren't stepped
   yet (`vehicle_pid` reserves a role for them);
-- `GamePlan` and the `ObserverGame` controller;
 - `Oracle(network_sim=True)`.
 
 ## Same seed, different visualizers
@@ -223,12 +230,14 @@ sim ms as the IO thread takes in wall time, so arming slipped by a random
 10–30 ms. Disabling logging made two runs match, which pinned the cause. Under
 an active gate, the patch opens the log synchronously instead.
 
-## Free mode: the Oracle `seed` does not repeat the noise
+## Channel noise has one seed: the Simulator's
 
-Without a conductor, `Oracle._received_copy` draws RSSI/Doppler noise from one
-`self._rng` shared by every vehicle's retransmit thread. The order in which
-threads draw from it varies, so `Oracle(seed=...)` alone does not make the
-noise repeat between free runs. Use `Simulator(seed=...)` for that.
+The Oracle has no seed of its own. A seeded run derives the RSSI/Doppler noise
+seed from `Simulator(seed=...)` (`_NOISE_SEED_KEY`) and draws each beacon
+copy's noise from its own generator. A free run draws it from one unseeded
+`self._rng`. An `Oracle(seed=...)` used to seed that shared generator, but
+every vehicle's retransmit thread draws from it in a varying order, so the
+noise never repeated between free runs. It was removed.
 
 ## Performance
 

@@ -61,7 +61,12 @@ class ObserverGameController(Controller):
         for sysid in game.observer_sysids:
             cmd = VehicleCommander(sysid, cmd_conns[sysid], gra_origin)
             holder = PathHolder()
-            step = FollowPlan(holder, game.duration_s)
+            step = FollowPlan(
+                holder,
+                game.duration_s,
+                floor_m=game.settings.altitude_floor_m,
+                max_descent_mps=game.settings.max_descent_mps,
+            )
             cmd.bind(step)
             self._cmds[sysid], self._steps[sysid] = cmd, step
             holders.append(holder)
@@ -127,6 +132,7 @@ class ObserverGameController(Controller):
             observers.append(own)
             clocks.append(clock)
         spoofer = self.ukf.latest(self.game.spoofer_sysid)
+        cov = self.ukf.latest_covariance(self.game.spoofer_sysid)
         if spoofer is None:
             return None
-        return joint_state(observers, spoofer), clocks
+        return joint_state(observers, spoofer), clocks, cov

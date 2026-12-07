@@ -103,6 +103,26 @@ def _romfs_json_newer_than(binary_path: Path) -> bool:
 | xtrack max | 9.3 m | 5.2 m | −4.1 m |
 | WP5 timing lag | — | +2.9 s | cumulative |
 
+### Notebook 2 seeded guided-waypoint check
+
+The active plan in `2-simple_sim_iris.ipynb` is `GuidedWaypointPlan`. A paired
+seed-42 run of that same short Iris scenario, compared with
+`tools/compare_flights.py`, gave:
+
+| Metric | Gazebo | NoVis | NoVis − Gazebo |
+|---|---:|---:|---:|
+| Mission duration | 23.60 s | 23.50 s | −0.09 s |
+| Mean altitude | 3.09 m | 3.03 m | −0.06 m |
+| Mean airspeed | 1.33 m/s | 1.34 m/s | +0.01 m/s |
+| Mean groundspeed | 0.96 m/s | 0.96 m/s | 0.00 m/s |
+| Mean throttle | 31.88% | 32.25% | +0.37% |
+
+The symmetric timing-free path distance was 0.13 m mean, 0.46 m p95, and
+0.54 m maximum. This is one paired run on a short route, not a general
+equivalence claim; it shows that the current models already track this Notebook
+2 route closely, so changing shared physics parameters is not justified by
+this benchmark alone.
+
 Remaining differences are fundamental simulation gaps (not fixable by parameters):
 1. **Throttle/speed offset**: SITL linear thrust vs Gazebo RPM+PID motor loop
 2. **Waypoint timing drift**: same motor response difference (same pattern as plane-zephyr)

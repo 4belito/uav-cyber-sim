@@ -101,7 +101,6 @@ class Oracle:
         rid_frequency: int = 5,
         rid_enabled: bool = True,
         radio: RadioModel | None = None,
-        seed: int | None = None,
     ) -> None:
         """
         Configure an Oracle. It is not usable until `bind` supplies the
@@ -135,8 +134,8 @@ class Oracle:
           no radio model, receptions have no measurements. Not supported
           together with `network_sim`. Whether a beacon is heard at all is
           still decided by `transmission_range` between *broadcast* positions.
-        * `seed` — seeds the measurement noise (RSSI and Doppler) when the
-          radio model has any.
+          The measurement noise is seeded by `Simulator(seed=...)`; a free run
+          draws it unseeded.
 
         Settings that cross a process boundary (heartbeat and stream rates, SITL
         speedup) are not here — they live in `simulator.params.simulation`,
@@ -150,8 +149,7 @@ class Oracle:
         if radio is not None and network_sim:
             raise ValueError("`radio` is not supported together with `network_sim`")
         self.radio = radio
-        self.seed = seed
-        self._rng = np.random.default_rng(seed)
+        self._rng = np.random.default_rng()
         # Latest *true* position and velocity of each vehicle, from its
         # `RIDFrame`s; the channel model needs them and nothing else may see them.
         self._true_pos: dict[int, ENU] = {}

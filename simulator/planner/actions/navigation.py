@@ -278,10 +278,19 @@ class FollowPlan(PeriodicTargetStep):
     (published by a `GamePlayer` thread) and sends its position and velocity at
     the vehicle's current sim time. Until the first plan arrives it sends
     nothing, so the vehicle holds where it is.
+
+    Safety limits, whatever the plan says: no setpoint below `floor_m` (ENU
+    metres, i.e. above the ground), and no commanded descent faster than
+    `max_descent_mps`, nor any descent at all at the floor (`None`: no limit).
     """
 
     def __init__(
-        self, holder: PathHolder, duration_s: float, update_interval: float = 0.1
+        self,
+        holder: PathHolder,
+        duration_s: float,
+        update_interval: float = 0.1,
+        floor_m: float | None = None,
+        max_descent_mps: float | None = None,
     ) -> None:
         super().__init__(
             name=f"follow game plan for {duration_s:g}s",
@@ -289,14 +298,27 @@ class FollowPlan(PeriodicTargetStep):
         )
         self.holder = holder
         self.duration_s = duration_s
+        self.floor_m = floor_m
+        self.max_descent_mps = max_descent_mps
 
     def next_target(self, t: float) -> Target | None:
-        """Return the latest plan's setpoint at the current sim time."""
+        """Return the latest plan's setpoint at the current sim time, made safe."""
         path = self.holder.get()
         now = self.mav_manager.state.sim_time_s()
         if path is None or now is None:
             return None
-        return path.at(now)
+        pos, vel = path.at(now)
+        return self._safe(pos, vel)
+
+    def _safe(self, pos: ENU, vel: ENU) -> Target:
+        """Apply the floor and descent limits to one setpoint."""
+        vz = vel.z
+        if self.max_descent_mps is not None:
+            vz = max(vz, -self.max_descent_mps)
+        if self.floor_m is not None and pos.z <= self.floor_m:
+            pos = ENU(pos.x, pos.y, self.floor_m)
+            vz = max(vz, 0.0)
+        return pos, ENU(vel.x, vel.y, vz)
 
     def is_done(self, t: float) -> bool:
         """Return whether `duration_s` has elapsed."""

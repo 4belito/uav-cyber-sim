@@ -47,8 +47,9 @@ if TYPE_CHECKING:
 
     from simulator.localization.game.model import FloatArray
 
-# A snapshot: the joint state, and each own vehicle's sim clock at that moment.
-Snapshot = tuple["FloatArray", list[float]]
+# A snapshot: the joint state, each own vehicle's sim clock at that moment, and
+# the planning side's covariance of the spoofer's `[p, v]` (`None`: not known).
+Snapshot = tuple["FloatArray", list[float], "FloatArray | None"]
 # A worker's reply: the paths and the solver's convergence (`None`: no solver),
 # or the error message.
 Reply = tuple[list[PlannedPath], bool | None, str] | str
@@ -196,13 +197,15 @@ class GamePlayer(threading.Thread):
         snap = self.snapshot()
         if snap is None:
             return
-        x0, clocks = snap
+        x0, clocks, prior_cov = snap
         if self._next_plan is None or clocks[0] >= self._next_plan:
             self._next_plan = clocks[0] + self.replan_s
-            self._plan(x0, clocks)
+            self._plan(x0, clocks, prior_cov)
 
-    def _plan(self, x0: FloatArray, clocks: Sequence[float]) -> None:
-        self._conn.send((x0, clocks[0]))
+    def _plan(
+        self, x0: FloatArray, clocks: Sequence[float], prior_cov: FloatArray | None
+    ) -> None:
+        self._conn.send((x0, clocks[0], prior_cov))
         reply: Reply = self._conn.recv()  # waits without the GIL
         if isinstance(reply, str):  # keep flying the previous plan
             logging.error(f"🎲 Game planner ({self.side}) failed: {reply}")

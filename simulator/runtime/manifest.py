@@ -75,7 +75,6 @@ class OracleManifest(TypedDict):
     network_sim: bool
     record_positions: bool
     radio: dict[str, object] | None
-    seed: int | None
 
 
 class VehicleManifest(TypedDict):
@@ -191,7 +190,6 @@ def build_manifest(oracle: Oracle, *, visualizer: str, speedup: float) -> RunMan
             "network_sim": oracle.network_sim,
             "record_positions": oracle.record_positions,
             "radio": None if radio is None else dataclasses.asdict(radio),
-            "seed": oracle.seed,
         },
         "vehicles": vehicles,
         "gcss": gcss,

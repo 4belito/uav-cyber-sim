@@ -48,7 +48,7 @@ Oracle's ground truth through a reception.
 | Beacon | `simulator/entities/riddata.py` | `RIDData` contains only spoofable broadcast claims. |
 | Uplink frame | `simulator/entities/riddata.py` | `RIDFrame(beacon, true_enu_pos, true_enu_vel)` is sent Logic → Oracle only; truth is not relayed. |
 | Reception | `simulator/entities/riddata.py` | `RIDReception(beacon, rssi_dbm, doppler_hz)` keeps receiver-side measurements separate from the beacon. |
-| Channel | `simulator/oracle.py` | `Oracle(radio=..., seed=...)`; `_received_copy` adds the RSSI and Doppler each receiver measures. |
+| Channel | `simulator/oracle.py` | `Oracle(radio=...)` (noise seeded by `Simulator(seed=...)`); `_received_copy` adds the RSSI and Doppler each receiver measures. |
 | MAVLink report | `simulator/helpers/connections/mavlink/customtypes/rid_reception.xml`, `rid_reception.py` | Defines and registers `RID_RECEPTION` (private message ID 42010); project connections use MAVLink 2 so the extended message ID can be decoded. |
 | Observer reporting | `simulator/runtime/vehicle/mav_manager.py` | `MAVLinkManager.report_rid_rx`, passed by `VehicleRuntime` as `RIDManager(on_reception=...)`, runs on the RID receive thread and forwards each `RIDReception` to GCS telemetry links. |
 | Config | `simulator/localization/config.py` | `RSSILocalization(radio, min_observers, range_std_m)` / `DopplerLocalization(radio, ukf, start_on_demand)` — GCS controller specs (`simulator.control.ControllerSpec`, added with `SimGCS.add`, at most one per GCS); each holds only its method's options and builds its estimator (`make_estimator`). |
@@ -133,7 +133,7 @@ consumers; estimates without covariance use the legacy isotropic fallback.
 ## Not yet implemented
 
 Pairing RSSI with the observer's position at beacon time; RSSI noise/bias
-experiments (`RadioModel.noise_std_db` + `Oracle(seed=...)` already exist);
+experiments (`RadioModel.noise_std_db` + `Simulator(seed=...)` already exist);
 spoof detection by comparing the claimed position with the estimate; a solver
 for 3 observers; AoA sensors.
 
@@ -183,4 +183,52 @@ Behaviors worth knowing:
   by several metres (offline check), so compare cases over several runs.
 - **Re-broadcast beacons:** a beacon is re-sent unchanged when no new fix came
   in; `read_sent_beacon_times` returns distinct send times.
+
+### Comparing Gazebo and NoVis game runs
+
+`tools/compare_game_runs.py` compares two archived `simulator/data/` folders
+without changing or rerunning the scenario. It reports actual-track differences
+at matching launch-relative times, each run's planned-versus-flown game-path
+error, and the spoofer's UKF error against truth when estimate logs are present.
+The output includes manifest mismatch warnings so comparisons with changed
+scenario settings are visible.
+
+Each `Simulator.launch()` clears the active `simulator/data/` outputs. Archive
+each run to a fresh directory before launching the other backend, then compare:
+
+```bash
+mkdir -p /tmp/doppler-runs
+# Run the scenario with Gazebo, then archive its outputs.
+cp -a simulator/data /tmp/doppler-runs/gazebo
+# Run the same scenario with NoVis, then archive its outputs.
+cp -a simulator/data /tmp/doppler-runs/novis
+uv run python -m tools.compare_game_runs \
+  /tmp/doppler-runs/gazebo /tmp/doppler-runs/novis \
+  --json-output /tmp/doppler-runs/comparison.json
+```
+
+The two destination paths must be fresh when copied; the second run's archive
+must not be nested inside the first. The comparison uses the per-vehicle
+`sim_epoch` records, `msgs/`, `game_plans/`, and any `rid_estimates_*.jsonl`
+files in each archive. Missing or unscorable game-plan/UKF data is shown as
+unavailable, not treated as zero error. This measures the gap; it does not
+alter either backend's physics or make their trajectories identical.
+
+A paired seed-7 run of the city game (`SCALE = 0.2`, 60 s game) showed why
+game-track differences should not be read as a direct aircraft-model error:
+
+| sysid | Cross-backend track RMSE | p95 |
+|---:|---:|---:|
+| 1 | 53.27 m | 99.40 m |
+| 2 | 34.08 m | 64.22 m |
+| 3 | 11.86 m | 15.60 m |
+| 4 | 14.07 m | 30.66 m |
+
+Yet each backend followed its own latest plan closely: plan-tracking RMSE was
+0.07–0.13 m in Gazebo and 0.08–0.11 m in NoVis. The spoofer UKF's 3-D RMSE
+against truth was 8.65 m and 9.58 m, respectively. This is consistent with the
+live game replanning from backend-specific states amplifying small differences;
+it is not evidence that either autopilot fails to track its plan. For an
+aircraft-physics check, compare a shared fixed route first (the Notebook 2 Iris
+benchmark is recorded in `copter-iris-sitl.md`) before tuning model parameters.
 
