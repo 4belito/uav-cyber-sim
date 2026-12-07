@@ -46,7 +46,8 @@ Jupyter notebooks in the root are the primary way to run simulations, numbered b
 - **Firmware.** Needs the ArduPilot fork flags `--clock-gate`, `--seed` and `--active-serial`.
 - **Gazebo.** Supported: SITL's gate also holds the world through the `ArduPilotPlugin`'s strict lockstep (`<lockstep>1</lockstep>`, set at runtime), and the plugin computes the IMU itself. Needs the rebuilt plugin installed (`cd ardupilot_gazebo/build && make && sudo make install`). Data is reproducible, but not the same as ArduPilot-physics data.
 - **Same seed across visualizers.** NoVis and QGC give bit-identical data (QGC only watches). Gazebo flies the vehicles with its own physics (`gazebo-iris`/`gazebo-zephyr` vs `copter-iris`/`plane-zephyr`), so its data is reproducible but a different dataset; plots look alike because the headless models were tuned to match.
-- **Not supported yet:** MITM, the Doppler game, `network_sim`.
+- **MITM and the Doppler game.** Both run on the clock. A MITM proxy is stepped like any other process, so each hop through it adds one clock step; it joins the clock only for vehicles that have one.
+- **Not supported yet:** `network_sim`.
 
 Details are in [`timing-and-reproducibility.md`](docs/context/timing-and-reproducibility.md).
 

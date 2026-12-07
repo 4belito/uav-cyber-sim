@@ -21,8 +21,8 @@ sim time. Each epoch of `clock_step_s` (default 10 ms) has three barrier phases:
 
 1. **ADVANCE**: every simulator (each SITL, through the fork's
    `--clock-gate HOST:PORT:PID`) runs to `T + step`.
-2. **DRAIN**: every software process (Logic, GCS, ADS-B injector, Oracle)
-   reads all pending input and sends nothing.
+2. **DRAIN**: every software process (Logic, GCS, ADS-B injector, MITM proxy,
+   Oracle) reads all pending input and sends nothing.
 3. **ACT**: each handles that input and sends its outputs.
 
 A message sent in one ACT is drained in the next epoch, so **every hop between
@@ -60,8 +60,8 @@ never changes a result.
 
 ## What a seeded run changes
 
-- **Logic, the GCS and the injector are single stepped loops**, not forwarding
-  threads. ADS-B reaches SITL over TCP (`VehPort.ADSB_SERIAL5`) in both
+- **Logic, the GCS, the injector and the MITM proxy are single stepped loops**,
+  not forwarding threads. ADS-B reaches SITL over TCP (`VehPort.ADSB_SERIAL5`) in both
   modes; a socat PTY pair, used before, could not join the clock and
   deadlocked seeded startup (SITL opens SERIAL5 only after the clock starts,
   while the clock waited for the injector, which waited for socat).
@@ -83,13 +83,30 @@ clocked process waits for the worker's result before completing that step.
 This makes game replanning repeatable within one physics backend; it does not
 make Gazebo and ArduPilot SITL trajectories identical.
 
+**MITM proxies are clocked too.** In a seeded run the proxy has no relay
+threads: `_ClockedMITM` (`simulator/mitm.py`) reads every link in DRAIN and
+forwards it all in ACT, link by link in a fixed order (downlink, uplink, then
+the backflows), then lets the strategy act on sim time (`on_step`).
+
+- **One more hop.** Like any process on the clock, the proxy adds one clock
+  step to each message that passes through it.
+- **Only where there is one.** A vehicle's MITM joins the clock only if the
+  vehicle has a MITM (`vehicle_participants(sysid, mitm=True)`).
+- **Retired with its vehicle.** Whoever takes the vehicle off the clock (its
+  owner GCS, or its own Logic when no GCS owns it) evicts the MITM too.
+- **The pursuit's Remote ID sniffer is stepped.** It syncs on the Oracle's
+  feed before the clock starts and is then read once per step, so it sees
+  exactly what the victim's Logic sees.
+
+> **Confidence:** Confirmed from repo (`simulator/mitm.py`,
+> `simulator/clock/participants.py`, `simulator/runtime/mitm/rid_sniffer.py`,
+> commit `378feb1`). Reproducibility with a MITM has not been re-verified here.
+
 ## Not supported yet (rejected by `_check_seeded_scenario`)
 
-These raise `NotImplementedError` rather than produce data that only looks
+This raises `NotImplementedError` rather than produce data that only looks
 reproducible:
 
-- MITM proxies, whose forwarder, sniffer and pursuit threads aren't stepped
-  yet (`vehicle_pid` reserves a role for them);
 - `Oracle(network_sim=True)`.
 
 ## Same seed, different visualizers

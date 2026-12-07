@@ -70,7 +70,8 @@ and work headless, with QGroundControl, or with Gazebo (which also needs the
 rebuilt `ardupilot_gazebo` plugin installed). Headless and QGroundControl give
 identical data for the same seed. Gazebo flies the vehicles with its own
 physics, so its data is reproducible but different from theirs, though plots
-look alike. MITM attacks and the Doppler game are not supported yet. See
+look alike. MITM attacks and the Doppler game run seeded too;
+`Oracle(network_sim=True)` is not supported yet. See
 [`2-simple_sim_iris.ipynb`](2-simple_sim_iris.ipynb) for a walkthrough and
 [Timing and Reproducibility](docs/context/timing-and-reproducibility.md) for
 the design.
